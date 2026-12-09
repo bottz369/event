@@ -373,6 +373,9 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
     style = normalize_style(style)
     render_height = canvas_height if canvas_height is not None else CANVAS_HEIGHT
     if not timetable_data: return Image.new('RGBA', (COL1_CANVAS_WIDTH, render_height), (0,0,0,255))
+    if style['venue_sections']:
+        from services.timetable_venues import render
+        return render(timetable_data, font_path, columns, failures, render_height, style)
     
     if st is not None:
         st.toast("画像生成完了！", icon="✅")

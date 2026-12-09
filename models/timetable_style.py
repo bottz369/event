@@ -1,7 +1,9 @@
 """Optional timetable typography/layout settings; absent values preserve legacy output."""
+import re
+
 DEFAULTS = dict(column_width=100, column_gap=120, custom_widths=False,
                 time_width=20, goods_width=30, artist_font=100, time_font=100, goods_font=100,
-                photo_cover=False, blank_goods=False, goods_prefix='')
+                photo_cover=False, blank_goods=False, goods_prefix='', venue_sections=[])
 LIMITS = dict(column_width=(60,140), column_gap=(0,480), time_width=(10,35),
               goods_width=(15,45), artist_font=(50,180), time_font=(50,180), goods_font=(50,180))
 
@@ -19,4 +21,19 @@ def normalize_style(value=None):
     result['blank_goods'] = source.get('blank_goods') is True
     prefix = source.get('goods_prefix', '')
     result['goods_prefix'] = prefix.strip()[:40] if isinstance(prefix, str) else ''
+    result['venue_sections'] = []
+    sections = source.get('venue_sections')
+    if isinstance(sections, list):
+        seen = set()
+        for section in sections[:8]:
+            if not isinstance(section, dict):
+                continue
+            start, label, color = (section.get(k) for k in ('from_time', 'label', 'color'))
+            if (not isinstance(start, str) or not re.fullmatch(r'(?:[01]\d|2[0-3]):[0-5]\d', start)
+                    or start in seen or not isinstance(label, str) or not label.strip()
+                    or not isinstance(color, str) or not re.fullmatch(r'#[0-9a-fA-F]{6}', color)):
+                continue
+            seen.add(start)
+            result['venue_sections'].append(dict(from_time=start, label=label.strip()[:120], color=color))
+        result['venue_sections'].sort(key=lambda s: s['from_time'])
     return result
