@@ -691,6 +691,27 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
     # ==========================================
     # ★追加: BUZZチケロゴの描画 (一番手前に描画)
     # ==========================================
+    # Project partner marks continue below BUZZ, keeping their original proportions.
+    import re
+    partner_y = 47
+    for partner in styles.get('partner_logos', [])[:6]:
+        filename = partner.get('filename', '')
+        if not re.fullmatch(r'line_media/[a-f0-9]{64}\.png', filename):
+            continue
+        from database import get_image_url
+        mark = load_image(get_image_url(filename))
+        if mark is None:
+            if failures is not None:failures.append(dict(kind='partner_logo', name=partner.get('name','')))
+            continue
+        bbox = mark.getbbox()
+        if bbox:mark = mark.crop(bbox)
+        width=max(20,min(480,int(partner.get('width',120))))
+        mark = mark.resize((width, max(1, round(mark.height * width / mark.width))), Image.Resampling.LANCZOS)
+        x=int(partner.get('x',CANVAS_W-width));y=int(partner.get('y',partner_y))
+        canvas.paste(mark, (x, y), mark)
+        boxes['partner_'+str(partner_y)] = [dict(left=x, top=y, right=x+width, bottom=y+mark.height)]
+        partner_y = y+mark.height+int(partner.get('gap',6))
+
     if styles.get("show_buzz_logo", False):
         buzz_logo_path = os.path.join("assets", "buzz-logo-appicon.jpg")
         if os.path.exists(buzz_logo_path):

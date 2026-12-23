@@ -337,7 +337,10 @@ def regenerate_tt_preview():
 
     try:
         font_path = os.path.join(os.path.abspath(FONT_DIR), st.session_state.tt_font)
-        img = generate_timetable_image(
+        from services.project_media import render_with,pending_timetable
+        draft = session_manager.get_draft_project()
+        img = pending_timetable(font_path) if draft and draft.settings.get('production_timetable_pending') else render_with(
+            draft.settings.get('artist_photos') if draft else None, generate_timetable_image,
             gen_list, font_path=font_path, columns=st.session_state.tt_columns,
             style=st.session_state.get("tt_style")
         )

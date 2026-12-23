@@ -120,6 +120,7 @@ def compose_flyer(project, source, variant, failures=None):
                   content_scale_w=styles[f"{variant}_scale_w"],
                   content_scale_h=styles[f"{variant}_scale_h"],
                   content_pos_y=styles[f"{variant}_pos_y"])
+    styles['partner_logos']=project.settings.get('partner_logos',[])
     def asset_url(field):
         asset = asset_service.get_asset_view(styles[field]) if styles.get(field) else None
         return get_image_url(asset.image_filename) if asset else None
@@ -133,6 +134,10 @@ def compose_flyer(project, source, variant, failures=None):
         failures=failures)
 
 
+from services.project_media import draft_render
+
+
+@draft_render
 def render(project, variant="tt", finished=False, failures=None):
     from services import font_service
     from logic_timetable import generate_timetable_image

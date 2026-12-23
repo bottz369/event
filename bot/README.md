@@ -1,5 +1,7 @@
 # BOTTZ AI — LINE Bot(アー写更新)
 
+自然文での新規制作・細かな修正・クラウド下書き・履歴の操作は [会話制作ガイド](PRODUCTION_CHAT.md) を参照。
+
 event-app の最初の実用 LINE Bot 機能。LINE グループで
 `@BOTTZ AI ○○のアー写更新` と送り、続けて画像を送ると、アーティスト `○○` の
 アー写(画像)を差し替えます。既存 `services/artist_service` をそのまま再利用し、

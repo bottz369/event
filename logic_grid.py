@@ -445,7 +445,8 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
     """
     from models.grid_photo import normalize_offsets
     offsets = normalize_offsets(photo_offsets)
-    target_artists = artists 
+    from services.project_media import resolve
+    target_artists = [resolve(a.name, a) if not getattr(a, 'is_comingsoon', False) else a for a in artists]
     total_images = len(target_artists)
     if total_images == 0: return None
 

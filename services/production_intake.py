@@ -122,18 +122,20 @@ def extract_document(data, filename):
     return text
 
 
-def analyze(overview,document_text,api_key,access_code,supplied_code):
+def analyze(overview,document_text,api_key,access_code,supplied_code,overview_only=False):
     if not api_key or not access_code: raise ValueError('AIの接続設定が必要です。')
     if not hmac.compare_digest(str(access_code).encode(),str(supplied_code).encode()):
         raise ValueError('利用コードを確認してください。')
     if not overview.strip() or len(overview)>20001 or not document_text.strip() or len(document_text)>MAX_TEXT:
         raise ValueError('概要と訂正は合計20000文字以内、資料は1〜60000文字で入力してください。')
     from services.production_table import single_table
-    table=single_table(document_text)
+    table=None if overview_only else single_table(document_text)
     if table and len(table['rows'])>100:
         raise ValueError(f'Excelに{len(table["rows"])}出演行あります。対応は合計100出演行までです。')
-    schema=_obj(dict(event=EVENT_SCHEMA,questions=_arr(S),warnings=_arr(S))) if table else SCHEMA
+    schema=_obj(dict(event=EVENT_SCHEMA,questions=_arr(S),warnings=_arr(S))) if table or overview_only else SCHEMA
     instructions=SYSTEM
+    if overview_only:
+        instructions+='\nExtract the overview only. No timetable was supplied. Do not invent performance times or ask for individual times. Return event, questions, warnings only.'
     if table:
         instructions+='\nThe app has strictly extracted ONE session from named Excel columns. Return event, questions, warnings only. Do not re-extract timetable parts or rows; the app will insert source rows directly. Read event OPEN/START only from explicit overview facts.'
     payload=dict(model=TEXT_MODEL,messages=[dict(role='system',content=instructions),
@@ -165,6 +167,11 @@ def analyze(overview,document_text,api_key,access_code,supplied_code):
         if kind=='boolean': return isinstance(value,bool)
         return isinstance(value,str)
     if not valid(result,schema): raise ValueError('解析結果の項目が不正です。資料を絞って再度お試しください。')
+    if overview_only:
+        from services.production_normalization import normalize_event
+        result['event']=normalize_event(result['event'],overview)
+        result['parts']=[]
+        return result
     if table:result['parts']=[table]
     part_count=len(result['parts']);row_count=sum(len(p['rows']) for p in result['parts'])
     if not part_count:

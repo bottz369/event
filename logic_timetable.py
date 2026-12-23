@@ -182,6 +182,8 @@ def _prefetch_tt_images(timetable_data, db, target_size=None, failures=None, pho
             clean = name_str.replace(" ", "").replace("　", "")
             if clean:
                 artist = db.query(Artist).filter(Artist.name.ilike(f"%{clean}%"), Artist.is_deleted == False).first()
+        from services.project_media import resolve
+        artist = resolve(name_str, artist)
         if artist and artist.image_filename:
             url = get_image_url(artist.image_filename)
             if url:
@@ -310,6 +312,8 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
                 clean = name_str.replace(" ", "").replace("　", "")
                 if clean: artist = db.query(Artist).filter(Artist.name.ilike(f"%{clean}%"), Artist.is_deleted == False).first()
 
+            from services.project_media import resolve
+            artist = resolve(name_str, artist)
             if artist and artist.image_filename:
                 url = get_image_url(artist.image_filename)
                 if url:
@@ -336,8 +340,16 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
                         has_image = True
         except Exception: pass
 
-    if has_image:
+    if style.get('photo_overlay_color'):
+        from PIL import ImageColor
+        if not has_image:
+            row_img=Image.new('RGBA',(int(row_width),int(row_height)),(0,0,0,255))
+        overlay_color=(*ImageColor.getrgb(style['photo_overlay_color']),style['photo_overlay_opacity'])
+    elif has_image:
         overlay_color = (0, 0, 0, OVERLAY_OPACITY)
+        if style.get('photo_tint'):
+            from PIL import ImageColor
+            overlay_color = (*ImageColor.getrgb(style['photo_tint']), OVERLAY_OPACITY)
     else:
         overlay_color = (0, 0, 0, 255) if name_str == "comingsoon" else (40, 40, 40, 230)
 

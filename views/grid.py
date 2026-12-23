@@ -45,7 +45,10 @@ def regenerate_grid_preview():
     # repo 直呼びをやめ service を通す(3層規律)。
     _unresolved = []
     from services.comingsoon import resolve_public_artists
-    target_artists = resolve_public_artists(order, session_manager.get_draft_rows(), failures=_unresolved)
+    from services.project_media import render_with
+    project_draft = session_manager.get_draft_project()
+    photos = project_draft.settings.get('artist_photos') if project_draft else None
+    target_artists = render_with(photos, resolve_public_artists, order, session_manager.get_draft_rows(), failures=_unresolved)
     if not target_artists:
         st.warning("表示するアーティストデータがありません。")
         return False
@@ -75,7 +78,7 @@ def regenerate_grid_preview():
         abs_font_path = os.path.join(
             os.path.abspath(FONT_DIR), st.session_state.grid_font
         )
-        img = generate_grid_image(
+        img = render_with(photos, generate_grid_image,
             target_artists,
             IMAGE_DIR,
             font_path=abs_font_path,
@@ -341,7 +344,9 @@ def generate_grid_image_buffer(artists, cols, rows, font_path, alignment, layout
         align_map = {"左揃え": "left", "中央揃え": "center", "右揃え": "right"}
         align_val = align_map.get(alignment, "center")
 
-        img = generate_grid_image(
+        from services.project_media import render_with
+        draft = session_manager.get_draft_project()
+        img = render_with(draft.settings.get('artist_photos') if draft else None, generate_grid_image,
             artists, IMAGE_DIR, 
             font_path=font_path, 
             row_counts=parsed_counts, is_brick_mode=is_brick, alignment=align_val

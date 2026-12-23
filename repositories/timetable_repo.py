@@ -35,7 +35,7 @@ def load_rows(db: Session, project_id: int) -> List[TimetableRowDraft]:
     try:
         rows = (
             db.query(TimetableRow)
-            .filter(TimetableRow.project_id == project_id)
+            .filter(TimetableRow.project_id == project_id, TimetableRow.sort_order >= 0)
             .order_by(TimetableRow.sort_order)
             .all()
         )
@@ -84,6 +84,7 @@ def save_rows(db: Session, project_id: int, drafts: List[TimetableRowDraft], *, 
         logger.error("save_rows: project_id is None")
         return False
 
+
     try:
         db.query(TimetableRow).filter(TimetableRow.project_id == project_id).delete()
         new_rows = [_draft_to_row(project_id, idx, d) for idx, d in enumerate(drafts)]
@@ -100,6 +101,25 @@ def save_rows(db: Session, project_id: int, drafts: List[TimetableRowDraft], *, 
             raise
         db.rollback()
         return False
+
+
+def reconcile_rows(db, project_id, drafts):
+    """Transactional bot edits without DELETE; negative positions retain retired rows."""
+    existing = db.query(TimetableRow).filter(TimetableRow.project_id == project_id).order_by(TimetableRow.sort_order).all()
+    pool = [r for r in existing if r.sort_order >= 0] + [r for r in existing if r.sort_order < 0]
+    fields = ('artist_name','duration','is_post_goods','adjustment','goods_start_time','goods_duration',
+              'place','add_goods_start_time','add_goods_duration','add_goods_place','is_hidden')
+    for index, draft in enumerate(drafts):
+        incoming = _draft_to_row(project_id, index, draft)
+        if index >= len(pool):
+            db.add(incoming)
+        else:
+            row = pool[index]
+            row.sort_order = index
+            for key in fields:setattr(row, key, getattr(incoming, key))
+    for row in pool[len(drafts):]:
+        row.sort_order = -row.id
+    db.flush()
 
 
 def copy_rows(db: Session, src_project_id: int, dest_project_id: int) -> bool:

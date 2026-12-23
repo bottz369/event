@@ -37,6 +37,7 @@ from utils.flyer_generator import create_flyer_image_shadow
 from utils.flyer_helpers import format_event_date, format_time_str
 from utils.logger import get_logger
 from utils.text_generator import build_event_summary_text
+from services.project_media import render_with
 
 logger = get_logger(__name__)
 
@@ -222,7 +223,8 @@ def _render_grid_image_for_project(
         # 落とすと出演者のセルごと消えて「TT にはいるのにグリッドに出ない」になる。
         from services.comingsoon import resolve_public_artists
         from services.timetable_service import get_rows_for_project
-        artists = resolve_public_artists(order, get_rows_for_project(project_id), failures=failures)
+        artists = render_with(settings.get('artist_photos'), resolve_public_artists,
+                              order, get_rows_for_project(project_id), failures=failures)
         if not artists:
             return None
 
@@ -259,7 +261,7 @@ def _render_grid_image_for_project(
                 font_path, FONT_DIR, _listing,
             )
 
-        img = generate_grid_image(
+        img = render_with(settings.get('artist_photos'), generate_grid_image,
             artists,
             "",  # image_dir_unused(logic_grid 側で未使用)
             font_path=font_path,
@@ -370,7 +372,10 @@ def _render_tt_image_for_project(
         else:
             logger.info("timetable font resolved: %s", font_path)
 
-        return generate_timetable_image(
+        if settings.get('production_timetable_pending'):
+            from services.project_media import pending_timetable
+            return pending_timetable(font_path)
+        return render_with(settings.get('artist_photos'), generate_timetable_image,
             gen_list, font_path=font_path, columns=tt_columns, failures=failures,
             style=settings.get("tt_style")
         )
@@ -485,6 +490,7 @@ def build_flyer_kwargs_for_project(project_id: int, variant: str = "grid") -> Op
     styles["event_free_viewing"] = event_config.get("free_viewing", False)
     styles["event_free_text"] = event_config.get("free_text", "")
     styles["event_free_notices"] = event_config.get("free_notices", "")
+    styles['partner_logos'] = event_project.settings.get('partner_logos', []) if event_project else []
 
     # --- ★view の「🔗 縦横比を固定」の再現(views/flyer.py:366 / 374) ---
     # grid_link / tt_link は FLYER_KEY_REGISTRY で persist=False = DB に保存されない

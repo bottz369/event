@@ -32,8 +32,13 @@ def render(rows, font_path, columns, failures, height, style):
     for i, ((section, group), count) in enumerate(zip(groups, slots)):
         body_height = round(available * count / sum(slots)) if i < len(groups) - 1 else available - used
         used += body_height
+        body_style={**ordinary_style, 'photo_tint': section.get('overlay_color', style.get('photo_tint',''))}
+        if section.get('photo_overlay_color'):
+            body_style.update(photo_overlay_color=section['photo_overlay_color'],photo_overlay_opacity=section['photo_overlay_opacity'])
+        elif section.get('overlay_color'):
+            body_style['photo_overlay_color']=None
         body = generate_timetable_image(group, font_path=font_path, columns=columns,
-            failures=failures, canvas_height=body_height, style=ordinary_style)
+            failures=failures, canvas_height=body_height,style=body_style)
         # The stripe stays before the native renderer's time-text inset (20px).
         draw = ImageDraw.Draw(body)
         slot_height = body_height / count

@@ -10,6 +10,7 @@ from models import ProjectDraft, TicketDraft, FreeTextDraft, TimetableRowDraft
 from models.event_format import KEY, new_part, schedule
 from models.timetable import build_grid_order_from_rows
 from services.production_intake import normalized
+from services.project_media import draft_render
 
 MAX_ROWS = 100
 
@@ -165,7 +166,8 @@ def open_background(data):
         raise ValueError('背景画像を開けませんでした。') from exc
 
 
-def render_package(draft,rows,background=None,logo=None,template=None):
+@draft_render
+def render_package(draft,rows,background=None,logo=None,template=None,preserve_layout=False,anchors=None):
     """Render both finished variants through existing renderers, without any persistence."""
     from services import font_service,artist_service,event_format_service
     from logic_grid import generate_grid_image
@@ -185,7 +187,9 @@ def render_package(draft,rows,background=None,logo=None,template=None):
     bg=open_background(background) if background else None
     logo_image=open_image(logo) if logo else title_logo(project.title,font)
     sources={};failures=[]
-    cfg=project.settings[KEY]
+    from models.event_format import options
+    cfg=project.settings.get(KEY) or options(project.settings)
+    project.settings[KEY]=cfg
     if cfg['enabled']:
         for variant in ('grid','tt'): sources[variant]=event_format_service.render(project,variant,failures=failures)
     else:
@@ -201,14 +205,18 @@ def render_package(draft,rows,background=None,logo=None,template=None):
             **({'photo_offsets':project.grid_settings['photo_offsets']} if project.grid_settings.get('photo_offsets') else {}))
         tt_rows=build_tt_gen_list_from_rows(rows,project.open_time,project.start_time,
             stage_events=project.settings.get('tt_stage_events'))
-        sources['tt']=generate_timetable_image(tt_rows,font_path=tt_font,columns=project.settings.get('tt_columns',2),
-            style=project.settings.get('tt_style'),failures=failures)
+        if project.settings.get('production_timetable_pending'):
+            from services.project_media import pending_timetable
+            sources['tt']=pending_timetable(font)
+        else:
+            sources['tt']=generate_timetable_image(tt_rows,font_path=tt_font,columns=project.settings.get('tt_columns',2),
+                style=project.settings.get('tt_style'),failures=failures)
     styles={e.short_key:e.default for e in FLYER_KEY_REGISTRY if e.persist}
-    styles.update(logo_scale=min(1.65, 235/(432*logo_image.height/logo_image.width)),logo_pos_y=0.0,footer_pos_y=600,subtitle_size=38,date_size=56,
+    if not preserve_layout:styles.update(logo_scale=min(1.65, 235/(432*logo_image.height/logo_image.width)),logo_pos_y=0.0,footer_pos_y=600,subtitle_size=38,date_size=56,date_format='EN',
                   venue_size=32,time_size=36,ticket_name_size=30,ticket_note_size=17,
                   ticket_gap=-30,note_gap=0,area_gap=22,free_viewing_size=50,free_note_size=24,free_notice_size=17)
-    if template is not None:styles.update(project.flyer_settings)
-    results={};metadata={};layout_reports={};final_args={}
+    if template is not None or preserve_layout:styles.update(project.flyer_settings)
+    results={};metadata={};layout_reports={};final_args={};anchors_applied=False
     for variant,source in sources.items():
         if source is None: raise ValueError('出演者の画像を生成できませんでした。')
         # Fit the image into the content area without stretching faces or type.
@@ -217,10 +225,16 @@ def render_package(draft,rows,background=None,logo=None,template=None):
         target_h=source.height*(1080/source.width)*(height_pct/100)
         # Put the main image below header; ticket block starts independently at 1100.
         position=round(675-(510+target_h/2))
-        styles.update({f'{variant}_scale_w':width_pct,f'{variant}_scale_h':height_pct,f'{variant}_pos_y':position})
+        if preserve_layout:
+            width_pct=styles.get(f'{variant}_scale_w',95)
+            height_pct=styles.get(f'{variant}_scale_h',width_pct)
+            position=styles.get(f'{variant}_pos_y',0)
+        else:
+            styles.update({f'{variant}_scale_w':width_pct,f'{variant}_scale_h':height_pct,f'{variant}_pos_y':position})
         render_styles={**styles,'event_multipart':cfg['enabled'],'event_free_viewing':cfg.get('free_viewing',False),
             'event_free_text':cfg.get('free_text',''),'event_free_notices':cfg.get('free_notices',''),
-            'content_scale_w':width_pct,'content_scale_h':height_pct,'content_pos_y':position}
+            'content_scale_w':width_pct,'content_scale_h':height_pct,'content_pos_y':position,
+            'partner_logos':project.settings.get('partner_logos',[])}
         if template is not None:
             render_styles.update({k:v for k,v in styles.items() if k in project.flyer_settings})
         for key in list(render_styles):
@@ -229,6 +243,23 @@ def render_package(draft,rows,background=None,logo=None,template=None):
             date_text=format_event_date(project.event_date,styles.get('date_format','EN')),venue_text=project.venue_name,subtitle_text=project.subtitle,
             open_time=project.open_time,start_time=project.start_time,ticket_info_list=[t.to_dict() for t in project.tickets],
             common_notes_list=project.ticket_notes,system_fallback_filename=font,failures=failures)
+        if preserve_layout:
+            if anchors and not anchors_applied:
+                # Text glyph height participates in the legacy vertical flow. Hold
+                # unrequested blocks at their previous baselines while preserving
+                # explicit position deltas from the user's edit.
+                for field in ('subtitle','date','venue','time','ticket_name','ticket_note',
+                              'free_viewing','free_note','free_notice'):
+                    _,observed=create_flyer_image_shadow(**args)
+                    if field in observed and field in anchors:
+                        delta=observed[field]['base_y']-anchors[field]['base_y']
+                        key=field+'_pos_y'
+                        render_styles[key]=render_styles.get(key,0)+delta
+                        styles[key]=render_styles[key]
+                anchors_applied=True
+            image,meta=create_flyer_image_shadow(**args)
+            results[variant]=png(image);metadata[variant]=meta
+            continue
         if template is not None:
             from services.production_layout import fit
             from services.production_templates import decode,META

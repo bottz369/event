@@ -110,6 +110,8 @@ def resolve_artists_in_order(names, failures=None) -> List[ArtistView]:
     neg = 0
     for n in names:
         found = by_name.get(n)
+        from services.project_media import resolve
+        found = resolve(n, found)
         if found is not None:
             out.append(found)
             continue

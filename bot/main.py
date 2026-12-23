@@ -1568,6 +1568,12 @@ def handle_event(event: dict, config: BotConfig) -> None:
     # Keep private image-wait state separate from the owner's group requests.
     pending_user = "dm:" + user_id if direct else user_id
 
+    if direct:
+        from bot import production_chat
+        if production_chat.handle(event, config):
+            pending_store.pop_valid(pending_user, time.time())
+            return
+
     # Existing-project edits use exactly the ordinary owner/group authorization.
     if event_type in ("message", "postback") and (direct or _is_group_active(group_id)):
         from bot import comingsoon
@@ -1712,6 +1718,15 @@ def health() -> dict:
     return {"status": "ok", "service": "bottz-ai-line-bot"}
 
 
+@app.get('/production-health')
+def production_health() -> dict:
+    from bot.production_chat import enabled
+    return dict(enabled=enabled(), ai_configured=bool(os.environ.get('OPENAI_API_KEY')),
+        storage_configured=bool(os.environ.get('SUPABASE_URL') and os.environ.get('SUPABASE_KEY')),
+        database_configured=bool(os.environ.get('SUPABASE_DB_URL') or os.environ.get('DB_URL')),
+        owners_configured=bool(load_config().owner_user_ids))
+
+
 @app.post("/callback")
 async def callback(request: Request) -> Response:
     config = load_config()
@@ -1728,7 +1743,8 @@ async def callback(request: Request) -> Response:
 
     for event in payload.get("events", []):
         try:
-            handle_event(event, config)
+            from starlette.concurrency import run_in_threadpool
+            await run_in_threadpool(handle_event, event, config)
         except Exception as e:  # 1 イベントの失敗で 200 を返せなくしない
             logger.error("handle_event error: %s", e, exc_info=True)
 

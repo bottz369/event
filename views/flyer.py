@@ -723,6 +723,8 @@ def _generate_preview(proj):
     styles["event_free_text"] = event_format_config().get("free_text", "")
     styles["event_free_notices"] = event_format_config().get("free_notices", "")
     styles["event_multipart"] = event_format_config().get("enabled", False)
+    draft = session_manager.get_draft_project()
+    styles['partner_logos'] = draft.settings.get('partner_logos',[]) if draft else []
     
     # フォント読み込み (絶対パス化 & ダウンロード)
     targets = ["subtitle", "date", "venue", "time", "ticket_name", "ticket_note", "free_viewing", "free_note", "free_notice"]
