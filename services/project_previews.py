@@ -115,6 +115,18 @@ def render_source(draft, rows):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def added_subtitle(draft, rows):
+    """Only reconstruct a prior flow when the subtitle is the sole change."""
+    from copy import copy
+    stamp = draft.flyer_settings.get(KEY)
+    if not (draft.subtitle and isinstance(stamp, dict) and stamp.get('render_source')
+            and _intact(stamp)):
+        return False
+    previous = copy(draft)
+    previous.subtitle = ''
+    return stamp['render_source'] == render_source(previous, rows)
+
+
 def artwork_source(background, logo):
     return [hashlib.sha256(blob).hexdigest() if blob else None for blob in (background, logo)]
 

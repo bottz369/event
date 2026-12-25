@@ -493,20 +493,22 @@ class EvidencePage(HTMLParser):
         # when that graphic happens to have its own photo or logo caption.
         # The grammatical subject can be an exception or just an example.
         # Check the scope of the predicate before binding it to a guest.
-        if _broader_scope(context) or any(alias in context for alias in self._aliases):
+        if any(alias in context for alias in self._aliases):
+            return False
+        if _broader_scope(headings):
             return False
         cut = re.fullmatch(r'別カット([a-z]|[0-9]{1,3})', label)
-        if cut and owner.tag == 'figure' and clause.startswith(('この'+cut[1]+'カットは',
+        if cut and not _broader_scope(clause) and owner.tag == 'figure' and clause.startswith(('この'+cut[1]+'カットは',
                                                                '別カット'+cut[1]+'は')):
             return not (_mentions_photos(clause) or REFERS_TO_GRANT.search(clause))
         if _other_only(label):
             # A logo inside a news box is not the subject of an unqualified
             # withdrawal. A dedicated logo figure may have local instructions.
-            return (owner.tag == 'figure' and not _mentions_photos(context)
+            return (owner.tag == 'figure' and not _broader_scope(clause) and not _mentions_photos(context)
                     and not _rights_axes(context) & {'channel', 'asset', 'purpose', 'withdrawal'}
                     and not REFERS_TO_GRANT.search(context) and not _exclusive_material(context))
         if _mentions_photos(label) and re.search(OLD, headings):
-            return not REFERS_TO_GRANT.search(clause)
+            return not _broader_scope(clause) and not REFERS_TO_GRANT.search(clause)
         # Do not allow generic labels such as "photo", "notice" or "icon"
         # to quarantine restrictions. An independently labelled guest photo
         # owns its local caption, including a withdrawal for that photo.
@@ -516,7 +518,7 @@ class EvidencePage(HTMLParser):
         if any(alias in label for alias in self._aliases):
             # A material identifier belongs to its own figure, not to all
             # photos of this artist. Unqualified prohibitions still apply.
-            return owner.tag == 'figure' and bool(PHOTO_REF.match(clause))
+            return owner.tag == 'figure' and not _broader_scope(clause) and bool(PHOTO_REF.match(clause))
         # A label such as "Updates press photo" is not evidence of another
         # artist. Require a separate, explicit subject or a narrowly local
         # instruction in a dedicated material card, never a general ban.
@@ -525,7 +527,9 @@ class EvidencePage(HTMLParser):
             return False
         named = re.match(re.escape(subject[1]) + r'(?:の|は|:)', clause)
         if named:
-            return True
+            return _guest_only(clause[named.end():])
+        if _broader_scope(clause):
+            return False
         if owner.tag not in ('figure', 'div') or not re.search(r'[\s:・_/-]'+PHOTO+r'$', raw_label.strip(), re.I):
             return False
         if owner.tag == 'figure' and re.match(r'この(?:写真|画像|許可|許諾)(?:の|は|を)', clause):
@@ -604,7 +608,8 @@ class EvidencePage(HTMLParser):
                 if (_other_only(headings) and not _mentions_photos(clause) and not refers_back
                         and not _rights_axes(clause) & {'channel', 'asset', 'withdrawal', 'purpose'}
                         and not (footer and _rights_axes(clause))
-                        and not _exclusive_material(clause) and not re.search(GLOBAL_TERMS, clause)):
+                        and not _broader_scope(clause) and not _exclusive_material(clause)
+                        and not re.search(GLOBAL_TERMS, clause)):
                     continue
                 if _unrelated_notice(clause):
                     continue
@@ -760,12 +765,43 @@ def _mentions_photos(text):
     return bool(re.search(PHOTO+r'|写真|画像|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
 
 
+# Scope can move to other photos without repeating a noun, including in
+# an attribute or after an exception. Resolve this before ignoring a card.
+_REMAINDER = re.compile(
+    r'残り|残る|残った|それ以外|そのほか|その他|ほか(?:の|は|も)|他(?:は|も|の|グループ|者|社)|'
+    r'(?:を|は)(?:のぞ|除|別に|別と|例外|対象外)|(?:だけ|のみ)(?:を|は)?例外|'
+    r'いがい|に加え|ならびに|に限らず|を含|全(?:ての)?(?:グループ|出演者|アーティスト)|'
+    r'(?:the)?restof|allother|remaining(?:images|photos|materials)')
+
+
 def _broader_scope(text):
-    """A caption may explicitly apply outside its own material card."""
-    return bool(re.search(
-        r'以外|除(?:く|き|い|外)|含(?:む|め|ま)|はじめ|問わず|に限らず|だけでなく|のみならず|'
-        r'どの.{0,20}も|いずれの|すべての|その他の|ほかの|全ての|'
+    return bool(_REMAINDER.search(text) or re.search(
+        r'以外|除(?:く|き|い|外)|含(?:む|め|ま|ん)|はじめ|問わず|だけでなく|のみならず|'
+        r'どの.{0,20}も|いずれの|すべての|全ての|'
         r'except|excluding|otherthan|including|notlimitedto|apartfrom', text))
+
+
+# An exception for users, a medium, a time or a purpose does not change
+# whose photograph is restricted. Only strip that qualifier immediately
+# after an explicitly bound subject, then check the entire remaining text.
+_LOCAL_QUALIFIER = re.compile(
+    r'(?:の(?:利用|使用|掲載))?(?:は|を|については|に関しては)、?'
+    r'(?:(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|紙面|会報)|'
+    r'(?:有料|一般|ファンクラブ)?(?:会員|関係者|本人|主催者|報道機関)|'
+    r'(?:報道|取材|告知|宣伝|広報)(?:用|目的)?|'
+    r'[月火水木金土日]曜日|平日|休日|当日|公演日|[0-9]{1,2}月[0-9]{1,2}日)'
+    r'(?:以外|いがい|を(?:除き|のぞき|除いて|のぞいて))')
+
+
+def _guest_only(tail):
+    material = re.match(r'(?:すべての|全ての|全部の)?(?:' + PHOTO + r'|写真|画像|素材)', tail)
+    if material:
+        tail = _LOCAL_QUALIFIER.sub('', tail[material.end():], count=1)
+    # A second subject, including an unnamed one, cannot inherit the first
+    # subject's exemption. Leave any uncertain continuation for review.
+    return not (_broader_scope(tail) or _mentions_photos(tail)
+                or REFERS_TO_GRANT.search(tail)
+                or re.search(r'ですが|ますが|ただし|一方|しかし|もまた|および|及び', tail))
 
 
 def _other_only(text):
@@ -776,8 +812,13 @@ def _other_only(text):
 def _exclusive_material(text):
     # A limitation *to* a logo or an exemption *for* a logo both affect
     # other materials. Only a statement about the logo alone is independent.
-    if re.fullmatch(r'(?:この|本)?ロゴ(?:だけ|のみ|に限り)(?:は|に限り|については)?、?'
-                    r'(?:事前の?)?(?:申請|連絡|相談|承諾)が必要(?:です)?', text):
+    if re.search(OTHER, text) and _REMAINDER.search(text):
+        return True
+    if re.fullmatch(
+            r'(?:この|本)?ロゴ(?:だけ|のみ|に限り)(?:は|に限り|については)?、?'
+            r'(?:(?:事前[のに]?)?(?:申請|連絡|相談|承諾|許可|承認|クレジット表記)'
+            r'(?:が必要(?:です)?|してください|必須)|'
+            r'(?:使用|利用|掲載)?(?:を|は)?禁止(?:です|します)?)', text):
         return False
     return bool(re.search(
         OTHER + r'(?:だけ|のみ|に限|以外|を除|は除)|'
@@ -789,8 +830,10 @@ def _unrelated_notice(text):
     # A complete ticket-sales announcement (including press admissions)
     # is independent of press-photo licensing. Never consume a suffix.
     if re.fullmatch(
-            r'(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|整理券の?(?:配布|配付|受付))(?:を|は|が)?'
+            r'(?:本日(?:の)?)?(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|'
+            r'(?:入場)?整理券の?(?:配布|配付|受付))(?:を|は|が)?(?:すでに|既に)?'
             r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
+            r'(?:前売り?券|当日券|入場券|チケット)(?:は|が)?完売(?:しました|いたしました|です)?|'
             r'(?:press|advance|general)?ticketsales(?:have|has|are|were)?(?:ended|closed|stopped|cancelled|canceled)\.?',
             text):
         return True
@@ -819,7 +862,7 @@ def _clauses(text):
 DATE_TERM = r'(?:(?:告知|掲載|公開|情報)?解禁日|(?:掲載|使用|利用|有効|配布)期限)'
 WAIVER = re.compile(
     r'(?:ただし、?)?'
-    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には|に際して)?)?'
+    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には?|に際して)?)?'
     r'(?:(?:(?:クレジット|撮影者(?:名|の氏名)?)(?:の)?(?:表記|記載|表示|明記)?|'
     r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾|一報))'
     r'(?:(?:は|が)?(?:一切)?(?:不要|任意)(?:です)?|(?:の)?(?:は|が)?(?:一切)?必要(?:は|が)?(?:ありません|ございません))|'
@@ -888,8 +931,9 @@ _RIGHTS_AXES = {
     'withdrawal': re.compile(
         r'前言|訂正|変更後|新たな規定|新方針|反故|取り決め|取決め|取りやめ|なかったこと|なかった事|取り消し|見合わせ|'
         r'(?:今後|以後|本日|ただ今|当面).{0,20}(?:中止|休止|停止|見送|終了|撤回)|'
-        r'(?:stop|cease|discontinue|suspend)(?:all|any|further)?(?:using|usage|use|posting|publishing|distribution|sharing)'
-        r'.{0,48}(?:portraits?|photos?|pictures?|images?|materials?|likeness)|'
+        r'(?:(?:stop|cease|discontinue|suspend)(?:the|all|any|further){0,3}'
+        r'(?:using|usage|use|posting|publishing|distribution|sharing)|takedown|remove|refrainfrom)'
+        r'.{0,48}(?:portraits?|photos?|pictures?|images?|materials?|likeness|shots?)|'
         r'revok|revocat|rescinded|withdrawn|withdrawal|permissioncancel|newpolicy|supersed|prohibit|forbidden'),
     'instruction': re.compile(
         r'載せ(?:ない|ません|る際)|載せること|載せられ|載せては|掲載先|'

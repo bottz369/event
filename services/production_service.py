@@ -185,7 +185,17 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     from utils.flyer_helpers import format_event_date
     from services.image_studio import open_image,png
     from utils.text_generator import build_event_summary_text
+    from services import project_previews as previews
     project, rows = deepcopy((draft, rows))
+    # A stored thumbnail or an asset ID alone is not a layout. Bootstrap
+    # the two frames together while keeping the previously selected assets.
+    metadata_only = {previews.KEY, 'event_type', 'planned_artist_count', 'bg_id', 'logo_id'}
+    initialize = (preserve_layout and template is None and not anchors
+                  and not (project.flyer_settings.keys() - metadata_only))
+    if initialize:
+        preserve_layout = False
+    restore_baselines = (preserve_layout and not anchors and template is None
+                         and previews.added_subtitle(project, rows))
     if template is not None:
         from services.production_templates import apply
         project=apply(project,rows,template)
@@ -237,6 +247,8 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
                   venue_size=32,time_size=36,ticket_name_size=30,ticket_note_size=17,
                   ticket_gap=-30,note_gap=0,area_gap=22,free_viewing_size=50,free_note_size=24,free_notice_size=17)
     if template is not None or preserve_layout:styles.update(project.flyer_settings)
+    elif initialize:
+        styles.update({k: v for k, v in project.flyer_settings.items() if k != previews.KEY})
     minimum = {'grid': grid_minimum, 'tt': tt_height}
     results={};metadata={};layout_reports={};final_args={};anchors_applied=False
     assets = {}
@@ -276,6 +288,11 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
         def measure():
             return create_flyer_image_shadow(**{**args, 'main_source': None, 'failures': None})[1]
         if preserve_layout:
+            # A reopened project may lack the chat's in-memory anchors. Use
+            # the proven old text flow, not a reset of the user's positions.
+            if restore_baselines and not anchors:
+                _, anchors = create_flyer_image_shadow(
+                    **{**args, 'subtitle_text': '', 'main_source': None, 'failures': None})
             if anchors and not anchors_applied:
                 # Text glyph height participates in the legacy vertical flow. Hold
                 # unrequested blocks at their previous baselines while preserving
