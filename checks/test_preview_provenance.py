@@ -37,7 +37,26 @@ def draft_for(settings):
 def storage(monkeypatch, database_mock):
     url = Mock(side_effect=lambda path: 'https://storage.invalid/' + path)
     monkeypatch.setattr(database_mock, 'get_image_url', url)
+    objects = {legacy()[pp.KEY]['originals']['grid']: PAIR['grid']}
+
+    def put(file, path):
+        objects[path] = file.getvalue()
+        return path
+
+    def get(location, **kwargs):
+        path = location.removeprefix('https://storage.invalid/')
+        return Mock(status_code=200 if path in objects else 404, content=objects.get(path, b''))
+
+    monkeypatch.setattr(database_mock, 'upload_image_to_supabase', put)
+    monkeypatch.setattr(web.requests, 'get', get)
     return url
+
+
+def save_fixture(db_module, flyer, settings):
+    with db_module.SessionLocal() as db:
+        db.add(db_module.TimetableProject(id=1, title='架空公演', event_date=date(2025, 1, 11),
+                                          flyer_json=json.dumps(flyer), settings_json=json.dumps(settings)))
+        db.commit()
 
 
 @pytest.fixture
@@ -55,7 +74,7 @@ def verified(monkeypatch, database_mock):
 
 def legacy():
     return {pp.KEY: dict(version=1, images={'grid': pp.thumbnail(PAIR['grid'])},
-                         originals={'grid': 'project_outputs/' + 'b' * 64 + '/grid.png'})}
+                         originals={'grid': 'project_outputs/' + hashlib.sha256(PAIR['grid']).hexdigest() + '/grid.png'})}
 
 
 @pytest.mark.parametrize('context', [None, 'broken', 'null', {}, {'artist_photos': {}},
@@ -71,7 +90,8 @@ def test_unconfirmed_legacy_has_no_thumbnail_or_link(storage, context):
 
 @pytest.mark.parametrize('context', [{'artist_photos': {NAME: 'manual.jpg'}},
                                      {'artist_photos': {NAME: 'line_media/manual.png'}}])
-def test_legacy_manual_history_is_visible_with_saved_context(storage, context):
+def test_legacy_manual_history_is_visible_with_saved_context(storage, context, database_mock):
+    save_fixture(database_mock, legacy(), context)
     original = json.dumps(legacy())
     card = pp.preview_card(original, 1, json.dumps(context))
     assert set(card['images']) == set(card['downloads']) == {'grid'}
@@ -91,12 +111,13 @@ def test_legacy_edit_cannot_turn_unknown_automatic_png_into_manual_history(datab
     storage.assert_not_called()
 
 
-def test_stamped_manual_photo_ignores_unrelated_research_and_upgrades(monkeypatch, storage):
+def test_stamped_manual_photo_ignores_unrelated_research_and_upgrades(monkeypatch, storage, database_mock):
     settings = {'artist_photos': {NAME: 'manual.png'}, auto.META: {NAME: {'validator': 1}}}
     check = Mock(side_effect=AssertionError('manual photos have no automatic source to recheck'))
     monkeypatch.setattr(auto, 'render_evidence_current', check)
     assert pp.rendered_matches(PAIR, settings, None)
-    saved = {pp.KEY: pp.prepare_for_settings(PAIR, settings)}
+    saved = {pp.KEY: pp.bind_project(pp.prepare_for_settings(PAIR, settings), 1)}
+    save_fixture(database_mock, saved, settings)
     monkeypatch.setattr(web, 'VERSION', web.VERSION + 1)
     assert set(pp.downloads(saved, 1, settings)) == set(PAIR)
     check.assert_not_called()
@@ -131,10 +152,11 @@ def test_cached_pair_cannot_be_relabelled(monkeypatch, database_mock, verified, 
 
 
 @pytest.mark.parametrize('change', ['revoked', 'replaced', 'validator', 'manual', 'thumbnail', 'original'])
-def test_saved_artifact_is_bound_to_current_sources_and_exact_files(monkeypatch, storage, verified, change):
+def test_saved_artifact_is_bound_to_current_sources_and_exact_files(monkeypatch, storage, verified, change, database_mock):
     settings, source = verified
     payload = pp.prepare_for_settings(PAIR, settings, pp.snapshot(PAIR, settings))
-    saved = {pp.KEY: payload}
+    saved = {pp.KEY: pp.bind_project(payload, 1)}
+    save_fixture(database_mock, saved, settings)
     assert payload['provenance']['validator'] == web.VERSION
     assert NAME in payload['provenance']['evidence']
     assert set(pp.downloads(saved, 1, settings)) == set(pp.decode(saved, settings)) == set(PAIR)
@@ -287,10 +309,11 @@ def test_native_size_render_to_saved_pair(monkeypatch, database_mock, verified, 
     monkeypatch.setattr(database_mock, 'supabase', Mock())
     settings, _ = verified
     expected = 'https://storage.invalid/' + settings['artist_photos'][NAME]
+    get_stored = web.requests.get
     def get(url, **kwargs):
         if url == expected:
             return Mock(status_code=200, content=web.clean_photo(PHOTO))
-        return Mock(status_code=404, content=b'')
+        return get_stored(url, **kwargs)
     monkeypatch.setattr(web.requests, 'get', get)
     draft = draft_for(deepcopy(settings))
     draft.settings['event_format'] = {'enabled': False}

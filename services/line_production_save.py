@@ -27,7 +27,7 @@ def persist(draft, rows, images, expected_revision, token):
     from database import SessionLocal, TimetableProject
     from repositories import project_repo, timetable_repo
     from services.production_update import fingerprint, ProjectChanged
-    from services.project_previews import prepare_for_settings, KEY, require_current
+    from services.project_previews import bind_project, prepare_for_settings, KEY, require_current
     from sqlalchemy import text
     if not token or len(token) != 32:
         raise ValueError('保存要求の識別子が不正です。')
@@ -66,11 +66,10 @@ def persist(draft, rows, images, expected_revision, token):
             if creation_token:copy.settings['line_creation_token']=creation_token
             project_repo.apply_draft(project, copy, rows=rows)
             timetable_repo.reconcile_rows(db, copy.id, rows)
-            # apply_draft preserves the last preview on editor saves. Only this
-            # reviewed, freshly uploaded pair may replace it in this transaction.
-            flyer = json.loads(project.flyer_json)
-            flyer[KEY] = payload
-            project.flyer_json = json.dumps(flyer, ensure_ascii=False)
+        # Only the reviewed pair for this ID may replace the last preview.
+        flyer = json.loads(project.flyer_json)
+        flyer[KEY] = bind_project(payload, project.id)
+        project.flyer_json = json.dumps(flyer, ensure_ascii=False)
         require_current(payload, draft.settings, db=db)
         project_id = project.id
         db.commit()

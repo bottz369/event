@@ -67,6 +67,7 @@ def handoff(messages):
     """Last check before the transport. Never send a sliced or modified batch."""
     checked = list(messages)
     groups = {}
+    detached = False
     for i, message in enumerate(checked):
         if isinstance(message, _Candidate):
             groups.setdefault(message.batch, []).append(i)
@@ -76,15 +77,19 @@ def handoff(messages):
             if any(re.search(r'/(?:delivery/|generated/\d+/flyer_(?!artist_crop_))',
                              str(message.get(key, '')))
                    for key in ('originalContentUrl', 'previewImageUrl')):
-                return [{'type': 'text', 'text': RECHECK}]
-    for batch, indexes in groups.items():
-        try:
+                detached = True
+    try:
+        if detached:
+            raise DeliveryHeld(RECHECK)
+        for batch, indexes in groups.items():
             if indexes[0] // 5 != indexes[-1] // 5 or not batch([checked[i] for i in indexes]):
                 raise DeliveryHeld(RECHECK)
-        except Exception:
+    except Exception:
+        # Retire every candidate in this outgoing response. A later change
+        # back to permissive terms must not resurrect a rejected generation.
+        for batch in groups:
             batch.cancel()
-            # Never leak an old link through a text fallback or send a partial pair.
-            return [{'type': 'text', 'text': RECHECK}]
+        return [{'type': 'text', 'text': RECHECK}]
     return [dict(m) if isinstance(m, _Candidate) else m for m in checked]
 
 
@@ -195,7 +200,13 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
             check_live()
             return ticket is None or ticket.current()
 
-        confirm.cancel = lambda: _cancel(ticket)
+        def retire():
+            with _lock:
+                if _active.get(scope) == suffix:
+                    del _active[scope]
+            _cancel(ticket)
+
+        confirm.cancel = retire
         return [_Candidate(m, confirm) for m in messages]
     except DeliveryHeld:
         _cancel(ticket)

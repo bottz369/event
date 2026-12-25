@@ -379,8 +379,14 @@ def persist_new_project(draft,rows,images=None):
         project=project_repo.stage_new_draft(db,draft)
         timetable_repo.add_new_project_rows(db,project.id,rows)
         if images is not None:
-            from services.project_previews import require_current
-            require_current(draft.flyer_settings[PREVIEW_KEY], draft.settings, db=db)
+            import json
+            from services.project_previews import bind_project, require_current
+            preview = bind_project(draft.flyer_settings[PREVIEW_KEY], project.id)
+            if preview.get('originals'):
+                flyer = json.loads(project.flyer_json)
+                flyer[PREVIEW_KEY] = preview
+                project.flyer_json = json.dumps(flyer, ensure_ascii=False)
+            require_current(preview, draft.settings, db=db)
         db.commit()
         return project.id
     except Exception as exc:

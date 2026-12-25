@@ -88,6 +88,15 @@ def test_originals_keep_exact_png_bytes_and_download_without_generation(monkeypa
         assert stored[path]==images[kind]
         assert Image.open(io.BytesIO(stored[path])).size==(1080,1350)
     monkeypatch.setattr(database,'get_image_url',lambda path:'https://example.test/'+path)
+    from contextlib import nullcontext
+    from services import output_integrity
+    previews.bind_project(payload,49)
+    row=SimpleNamespace(flyer_json=json.dumps({previews.KEY:payload}), settings_json='{}')
+    db=Mock()
+    db.get.return_value=row
+    monkeypatch.setattr(database,'SessionLocal',lambda:nullcontext(db))
+    monkeypatch.setattr(output_integrity.requests,'get',lambda url,**kw:
+                        Mock(status_code=200,content=stored[url.removeprefix('https://example.test/')]))
     links=previews.downloads({previews.KEY:payload},49)
     assert all(links[k].endswith('?download=flyer_49_'+k+'.png') for k in ('grid','tt'))
     assert previews.downloads({previews.KEY:{'originals':{'grid':'https://evil.test/a'}}},49)=={}

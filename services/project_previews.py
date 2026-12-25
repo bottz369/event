@@ -5,6 +5,7 @@ import io
 import json
 import logging
 import re
+import uuid
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -251,6 +252,8 @@ def _prepare_originals(images, settings, *, staged):
     else:
         require_current(payload, context)
     payload['originals'] = originals
+    payload['generation'] = uuid.uuid4().hex
+    payload['png_bytes'] = {kind: len(blob) for kind, blob in blobs.items()}
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
     return payload
@@ -285,35 +288,92 @@ def prepare_for_settings(images, settings, rendered=None):
     return prepare(images, settings)
 
 
-def _downloads(payload, project_id):
-    from services import private_delivery
-    if not payload.get('originals') or private_delivery.configured():
-        return {}
+def bind_project(payload, project_id):
+    """Bind a fresh public pair inside the insert/update transaction, once the ID exists."""
+    if not payload.get('originals'):
+        return payload
+    if (not _intact(payload) or 'project_id' in payload or not payload.get('generation')
+            or type(project_id) is not int or project_id < 1):
+        raise OutputStorageError('完成画像と公演を対応付けられません。')
+    payload['project_id'] = project_id
+    payload.pop('checksum')
+    payload['checksum'] = _digest(payload)
+    return payload
+
+
+def _still_saved(payload, project_id, settings):
+    """Read a new snapshot after all network work, including live rights verification."""
+    from database import SessionLocal, TimetableProject
+    with SessionLocal() as db:
+        row = db.get(TimetableProject, project_id)
+        if row is None or _object(row.flyer_json).get(KEY) != payload:
+            return False
+        saved = _object(row.settings_json or '{}')
+        if _legacy(payload):
+            return _manual_history(saved) and saved == _object(settings)
+        return payload['provenance'] == source_signature(saved)
+
+
+def _checked_links(payload, project_id, settings, images):
+    """Read both originals, verify role, digest and derived JPEG, then publish together.
+
+    Content-addressed public storage prevents application overwrites, not revocation
+    of a URL already distributed. Never cache links or issue them for private media.
+    """
     from database import get_image_url
-    try:
-        files = payload.get('originals', {})
-        if not _legacy(payload):
-            hashes = payload.get('png_sha256', {})
-            if set(files) != {'grid', 'tt'} or any(
-                    path != f'project_outputs/{hashes.get(kind)}/{kind}.png'
-                    for kind, path in files.items()):
-                return {}
-        return {kind: get_image_url(path) + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
-                for kind, path in files.items() if kind in ('grid', 'tt') and isinstance(path, str)
-                and re.fullmatch(r'project_outputs/[a-f0-9]{64}/' + kind + r'\.png', path)}
-    except (ValueError, TypeError, AttributeError):
+    from services.output_integrity import read_back
+    files = payload['originals']
+    legacy = _legacy(payload)
+    roles = set(files)
+    if (type(project_id) is not int or project_id < 1 or not isinstance(files, dict)
+            or roles != set(images) or roles != set(payload['images'])
+            or roles != {'grid', 'tt'} and not (legacy and roles == {'grid'})):
         return {}
+    if not legacy and (set(payload['png_sha256']) != roles or set(payload['png_bytes']) != roles
+                       or not re.fullmatch('[a-f0-9]{32}', payload['generation'])
+                       or payload.get('project_id') != project_id):
+        return {}
+    links = {}
+    for kind, path in files.items():
+        match = re.fullmatch(r'project_outputs/([a-f0-9]{64})/' + kind + r'\.png', path)
+        if not match or not legacy and match[1] != payload['png_sha256'][kind]:
+            return {}
+        url = get_image_url(path)
+        blob = read_back(path, url)
+        if (not legacy and len(blob) != payload['png_bytes'][kind]
+                or hashlib.sha256(blob).hexdigest() != match[1]
+                or thumbnail(_png(blob)) != payload['images'][kind]):
+            return {}
+        links[kind] = url + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
+    if not legacy and payload['provenance']['evidence']:
+        # The rights may have changed while either object was in flight.
+        from services.project_media import photos_current
+        if not photos_current(payload['provenance']['photos'], _object(settings).get(artist_automation.META)):
+            return {}
+    return links if _still_saved(payload, project_id, settings) else {}
 
 
 def downloads(value, project_id, settings=None):
-    """Issue links only after checking the saved photo sources and PNG references."""
-    return _downloads(_authorized(value, settings)[0], project_id)
+    """Use the gallery gate also for callers requesting only the URLs."""
+    return preview_card(value, project_id, settings)['downloads']
 
 
 def preview_card(value, project_id, settings, *, defer=False):
-    """One source check for both thumbnails and both links in this response."""
+    from services import private_delivery
     payload, status = _authorized(value, settings, defer=defer)
-    return dict(images=_decode(payload), downloads=_downloads(payload, project_id), preview_status=status)
+    images = _decode(payload)
+    links = {}
+    if 'originals' in payload:
+        if defer:
+            return dict(images={}, downloads={}, preview_status='check')
+        try:
+            if not private_delivery.configured():
+                links = _checked_links(payload, project_id, settings, images)
+        except Exception:
+            _LOG.warning('Gallery pair verification failed')
+        if not links:
+            return dict(images={}, downloads={}, preview_status='held')
+    return dict(images=images, downloads=links, preview_status=status)
 
 
 def revision(project):
@@ -386,7 +446,7 @@ def save(project_id, images, expected_revision=None, *, settings=None, expected_
         if expected_source and fingerprint(project, timetable_repo.load_rows(db, project_id)) != expected_source:
             raise SourceChanged(changed)
         data = json.loads(project.flyer_json or '{}')
-        data[KEY] = payload
+        data[KEY] = bind_project(payload, project_id)
         project.flyer_json = json.dumps(data, ensure_ascii=False)
         require_current(payload, saved, db=db)
         db.commit()

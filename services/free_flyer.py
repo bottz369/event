@@ -281,7 +281,7 @@ def save(document, project_id=None, expected=None):
                 if saved.get('save_key')==document['save_key']:
                     db.rollback();return candidate.id
             project=project_repo.stage_new_draft(db,ProjectDraft(title=document['title'],open_time='',start_time='',flyer_settings={KEY:deepcopy(document)}))
-        payload=json.loads(project.flyer_json or '{}');payload[KEY]=deepcopy(document);payload[project_previews.KEY]=preview
+        payload=json.loads(project.flyer_json or '{}');payload[KEY]=deepcopy(document);payload[project_previews.KEY]=project_previews.bind_project(preview, project.id)
         project.flyer_json=json.dumps(payload,ensure_ascii=False);project.title=document['title']
         for name,path,kind in [(document['title']+' 原本',document['original'],'flyer'),(document['title']+' 完成',document['current'],'flyer')]+[(a['name'],a['path'],a['kind']) for a in document.get('assets',[]) if a.get('register')]:
             if not valid_path(path) or kind not in ('logo','background','flyer'): raise ValueError('素材の指定が不正です。')

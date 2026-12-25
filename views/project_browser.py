@@ -102,7 +102,7 @@ def render():
         for p in cards[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
             with st.container(border=True):
                 if p.get('preview_status') == 'check':
-                    if st.button('アー写の利用条件を再確認して画像とダウンロードを表示',
+                    if st.button('保存画像と利用条件を確認してダウンロードを表示',
                                  key=f"btn_browser_check_{p['id']}"):
                         with st.spinner('保存時の素材と現在の利用条件を照合しています…'):
                             p = {**p, **project_service.get_project_preview(p['id'])}
