@@ -452,6 +452,13 @@ def _compose(bg_source, logo_source, main_source, styles, date_text, venue_text,
         main_y = (main_base_y - (target_h // 2)) - pos_y_off
         canvas.paste(main_resized, (main_x, main_y), main_resized)
         layout_meta["main"] = {"base_x": main_base_x, "base_y": main_base_y}
+        # Retain a measurable legibility signal even when a long label needed
+        # individual fitting. Do not rewrite saved frames or emit extra pages.
+        label_size = main_img.info.get("min_label_size")
+        if isinstance(label_size, (float, int)) and label_size > 0:
+            label_px = label_size * target_h / main_img.height
+            layout_meta["main"].update(min_label_px=round(label_px, 2),
+                                       split_recommended=label_px < 12)
         boxes['main'] = [dict(left=main_x, top=main_y, right=main_x+target_w, bottom=main_y+target_h)]
 
     # --- 4. ロゴ (★影機能追加) ---

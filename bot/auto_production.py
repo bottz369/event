@@ -78,12 +78,14 @@ def _credentials():
 
 
 def _push(user,messages,config):
+    from bot.image_delivery import handoff
     for i in range(0,len(messages),5):
+        outgoing = handoff(messages[i:i+5])
         try:
             response=requests.post('https://api.line.me/v2/bot/message/push',
                 headers={'Authorization':'Bearer '+config.channel_access_token,
                          'X-Line-Retry-Key':str(uuid.uuid4())},
-                json={'to':user,'messages':messages[i:i+5]},timeout=(10,30))
+                json={'to':user,'messages':outgoing},timeout=(10,30))
             if response.status_code!=200:return False
         except requests.RequestException:return False
     return True
@@ -157,8 +159,12 @@ def _preview_messages(s):
         return True
 
     try:
-        messages = image_delivery.stage(_transport(), package['images'], 0, names,
-                                        current_version, automatic=bool(signature['evidence']))
+        if draft.settings.get('production_timetable_pending'):
+            names.pop('tt', None)
+        messages = image_delivery.stage(_transport(), package['images'], s.target_id or 0, names,
+                                        current_version, automatic=bool(signature['evidence']),
+                                        scope='wizard:' + s.token, settings=draft.settings,
+                                        version=s.baseline['revision'] if s.target_id else str(revision))
     except image_delivery.DeliveryHeld as exc:
         if str(exc) == image_delivery.UPLOAD:
             return [_text('画像の送信準備に失敗しました。「確認」で再試行できます。')]
@@ -235,6 +241,8 @@ def _download(message,config,limit):
 
 
 def _invalidate(s,parsed=False):
+    from bot.image_delivery import invalidate
+    invalidate('wizard:' + s.token)
     s.revision+=1;s.package=None
     s.stage='review' if parsed and s.result else 'collect'
 
@@ -441,6 +449,7 @@ def handle(event,config):
         if s.uncertain:
             respond(_status(s));return True
         if text=='中止':
+            _invalidate(s)
             SESSIONS.pop(user);respond([_text('AI制作を終了しました。保存済みプロジェクトと元の素材は変更していません。')]);return True
         if s.project_id:
             respond(_status(s));return True

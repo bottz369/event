@@ -202,7 +202,7 @@ def _prefetch_tt_images(timetable_data, db, target_size=None, failures=None, pho
     return image_cache
 
 
-def draw_centered_text(draw, text, box_x, box_y, box_w, box_h, font_path, max_font_size, align="center"):
+def draw_centered_text(draw, text, box_x, box_y, box_w, box_h, font_path, max_font_size, align="center", *, dense=False):
     text = str(text).strip()
     if not text: return
     current_font_size = max_font_size
@@ -221,12 +221,21 @@ def draw_centered_text(draw, text, box_x, box_y, box_w, box_h, font_path, max_fo
     if align == "center": final_x = box_x + (box_w - text_w) / 2
     elif align == "right": final_x = box_x + box_w - text_w
     else: final_x = box_x
+    if dense:
+        # Pillow's anchor includes the font's ascender. Center the actual ink
+        # so that taller glyphs and their shadow cannot spill into the next row.
+        if text_w > box_w - 10 or text_h > box_h - 4:
+            from services.production_layout import LayoutError
+            raise LayoutError('時間割の文字が枠に収まりません。制作対象の分割が必要です。')
+        final_x -= bbox[0]
+        final_y -= bbox[1]
     
     # 視認性を高めるためのテキストの影（ドロップシャドウ）
     draw.multiline_text((final_x+2, final_y+2), text, fill=(0,0,0,200), font=font, spacing=4, align=align)
     draw.multiline_text((final_x, final_y), text, fill=COLOR_TEXT, font=font, spacing=4, align=align)
+    return getattr(font, 'size', None) if dense else None
 
-def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_width, row_height, columns, image_cache=None, failures=None, style=None):
+def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_width, row_height, columns, image_cache=None, failures=None, style=None, *, dense=False):
     time_str, name_str = row_data[0], str(row_data[1]).strip()
     goods_time, goods_place = row_data[2], row_data[3]
 
@@ -234,6 +243,10 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
     font_size_artist = min(80, max(20, int(row_height * 0.45)))
     font_size_time = min(70, max(18, int(row_height * 0.40)))
     font_size_goods = min(50, max(15, int(row_height * 0.35)))
+    if dense:
+        font_size_artist = min(80, int(row_height * .72))
+        font_size_time = min(64, int(row_height * .66))
+        font_size_goods = min(60, int(row_height * .64))
 
     style = normalize_style(style)
     font_size_artist = max(1, round(font_size_artist * style['artist_font'] / 100))
@@ -250,8 +263,8 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
         artist_x = time_x + time_w
         goods_x = row_width - goods_w - 40
     else:
-        time_w = int(row_width * 0.20)
-        goods_w = int(row_width * 0.30)
+        time_w = int(row_width * (.24 if dense else .20))
+        goods_w = int(row_width * (.34 if dense else .30))
         artist_w = row_width - time_w - goods_w - 40
         
         time_x = 20
@@ -317,9 +330,6 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
     # ---------------------------------------------------------
     # 2. テキスト描画
     # ---------------------------------------------------------
-    draw_centered_text(draw, time_str, base_x + time_x, base_y, time_w, row_height, font_path, font_size_time, align="left")
-    draw_centered_text(draw, name_str, base_x + artist_x, base_y, artist_w, row_height, font_path, font_size_artist, align="center")
-    
     goods_info = "" if style['blank_goods'] else "-"
     if goods_time:
         if " / " in goods_time:
@@ -334,13 +344,23 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
             goods_info = f"{goods_time} ({goods_place})" if goods_place else goods_time
         if style['goods_prefix']:
             goods_info = '\n'.join(style['goods_prefix'] + line for line in goods_info.splitlines())
-    draw_centered_text(draw, goods_info, base_x + goods_x, base_y, goods_w, row_height, font_path, font_size_goods, align="left")
+    for text, x, width, size, align in (
+        (time_str, time_x, time_w, font_size_time, "left"),
+        (name_str, artist_x, artist_w, font_size_artist, "center"),
+        (goods_info, goods_x, goods_w, font_size_goods, "left"),
+    ):
+        actual = draw_centered_text(draw, text, base_x + x, base_y, width, row_height,
+                                    font_path, size, align=align, dense=dense)
+        if dense and actual:
+            canvas.info['min_label_size'] = min(actual, canvas.info.get('min_label_size', actual))
 
 def generate_timetable_image(timetable_data, font_path=None, columns=2, failures=None, canvas_height=None, style=None):
-    style = normalize_style(style)
-    render_height = canvas_height if canvas_height is not None else CANVAS_HEIGHT
     if not timetable_data:
         raise ValueError("タイムテーブルのデータがありません。")
+    # Templates supply a style, even when all its sliders are at defaults.
+    dense = 25 < len(timetable_data) <= 100 and style is None and canvas_height is None
+    style = normalize_style(style)
+    render_height = canvas_height if canvas_height is not None else CANVAS_HEIGHT
     if style['venue_sections']:
         from services.timetable_venues import render
         return render(timetable_data, font_path, columns, failures, render_height, style)
@@ -367,7 +387,11 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
             canvas_width = COL2_CANVAS_WIDTH
             rows_in_column = max(len(left_data), len(right_data))
 
-        if rows_in_column == 0: rows_in_column = 1
+        if dense:
+            # Preserve the standard 3600 × 2400 sheet while it can fit all
+            # rows. A 90 px pitch still clears the 24 px/row final check
+            # at 90% flyer width for exceptionally long schedules.
+            render_height = max(CANVAS_HEIGHT, rows_in_column * 90)
         
         # ---------------------------------------------------------
         # ★ 高さの自動調整ロジック
@@ -403,7 +427,7 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
         y = margin_between_rows / 2
         for row in left_data:
             draw_one_row(draw, canvas, 0, y, row, font_path, db, single_col_width, row_height,
-                         columns, image_cache=image_cache, failures=failures, style=style)
+                         columns, image_cache=image_cache, failures=failures, style=style, dense=dense)
             y += slot_height
 
         # --- 右列の描画 ---
@@ -412,7 +436,7 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
             y = margin_between_rows / 2 
             for row in right_data:
                 draw_one_row(draw, canvas, right_col_start_x, y, row, font_path, db, single_col_width,
-                             row_height, columns, image_cache=image_cache, failures=failures, style=style)
+                             row_height, columns, image_cache=image_cache, failures=failures, style=style, dense=dense)
                 y += slot_height
             
         if st is not None:

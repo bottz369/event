@@ -145,7 +145,9 @@ def _status(state):
 
     try:
         images = image_delivery.stage(transport._transport(), state['images'], state['project_id'] or 0,
-                                      names, current_version, automatic=bool(signature['evidence']))
+                                      names, current_version, automatic=bool(signature['evidence']),
+                                      scope='chat:' + state['token'], settings=draft.settings,
+                                      version=state.get('baseline') or str(state['revision']))
     except image_delivery.DeliveryHeld as exc:
         if str(exc) == image_delivery.UPLOAD:
             return [_controls(state, '画像を送信準備できませんでした。「確認」で再試行してください。')]
@@ -154,7 +156,39 @@ def _status(state):
     return [_controls(state, text), *images]
 
 
+def _expire_delivery(state):
+    from bot.image_delivery import invalidate
+    invalidate('chat:' + state['token'])
+
+
+def _checked_status(state):
+    """A blocked publication can be replaced once, never by relabelling old PNGs."""
+    ready = state.get('render_ready')
+    messages = _status(state)
+    if not ready or state.get('render_ready') or not state.get('current'):
+        return messages
+    draft = state['current']['draft']
+    from services import project_previews as pp
+    from services.project_media import render_context
+    signature = pp.source_signature(draft.settings)
+    if not signature['evidence'] or not pp.rendered_matches(
+            state.get('images'), draft.settings, draft.flyer_settings.get(pp.KEY)):
+        return messages
+    _expire_delivery(state)
+    # Prove a photo was actually held. A revision conflict, corrupted stamp or
+    # upload failure must not turn into an automatic edit or new paid search.
+    with render_context(draft.settings) as approved:
+        if not signature['evidence'].keys() - approved.keys():
+            return messages
+        fresh = deepcopy(state)
+        fresh.update(saved=False, save_token='')
+        _render(fresh)
+    state.update(fresh)
+    return _status(state)
+
+
 def _remember(state):
+    _expire_delivery(state)
     if state['current']:
         state['history'] = (state['history'] + [deepcopy(state['current'])])[-8:]
     state['redo'] = []
@@ -529,8 +563,9 @@ def _run(user, config, state, action, payload):
         state.update(busy=False, interrupted=False)
         _checkpoint(user, config, state)
         completed=True
-        messages = _status(state)
-        if state.get('images') and not state.get('render_ready'):
+        first = state.get('current')
+        messages = _checked_status(state)
+        if state.get('current') is not first or (state.get('images') and not state.get('render_ready')):
             _checkpoint(user, config, state)
         notice = state.pop('notice', '')
         if notice:
@@ -640,6 +675,7 @@ def handle(event, config, queued=False):
                 reply([_text('保存結果の確認待ちです。「保存」で同じ保存要求を確認してください。重複して新規作成しません。')]); return True
             elif text in ('終了', '中止'):
                 _clear_queue(user,config)
+                _expire_delivery(state)
                 state = _new(); state['closed'] = True; STATES[user] = state
                 _checkpoint(user, config, state)
                 reply([_text('会話制作を終了しました。保存済みの案件は残っています。再開は「案件 #番号」、新規は「フライヤー作成」と送信してください。')]); return True
@@ -691,6 +727,8 @@ def handle(event, config, queued=False):
                 action, payload = 'edit', text
             else:
                 reply([_text('テキスト・画像・PDF・Excel(.xlsx)・CSVを送信してください。')]); return True
+            if action not in ('status', 'save'):
+                _expire_delivery(state)
             state['revision'] += 1; state['busy'] = True
             try:
                 _checkpoint(user, config, state)

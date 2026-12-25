@@ -35,7 +35,7 @@ def test_signature_pins_primary_id_and_affiliation_after_json_roundtrip():
     }
     assert first != page(group(**{'@id': '/replacement'}, **agency)).identity_signature()
     assert first != page(group(**{'@id': '/acts/2025'}, memberOf='架空丙')).identity_signature()
-    assert web.VERSION == 3
+    assert web.VERSION == 4
 
 
 @pytest.mark.parametrize('left,right,related', [

@@ -25,6 +25,7 @@ _search_slots = BoundedSemaphore(SEARCH_WORKERS)
 _LIMIT = f"1回の調査上限{MAX_SEARCH}組に到達"
 _TIMEOUT = "調査の開始時間上限に到達"
 _FAILED = "調査時に通信・処理エラーが発生しました"
+_TEMPORARY = "公式サイトの通信制限または一時障害のため、時間をおいて再確認してください"
 
 
 def enabled():
@@ -122,6 +123,8 @@ def _check(row, need_photo, pages=None, batch=None):
     for url in dict.fromkeys([row.get('source',''),row.get('photo_page','')]):
         if not url: continue
         current = page(url)
+        if current is None and batch and batch.temporary(url):
+            return dict(item, pending=_TEMPORARY)
         if current is None or not current.identifies(name): return item
         identity_pages.append(current)
     if not identity_pages: return item
@@ -192,12 +195,16 @@ def recheck(name, record, need_photo=True, *, batch=None):
     pages = {}
     for url in sources:
         pages[url] = batch.page(url)
+        if pages[url] is None and batch.temporary(url):
+            return dict(pending=_TEMPORARY)
         if pages[url] is None or not pages[url].identifies(name):
             return dict(pending=web.IDENTITY_HOLD)
     row = dict(name=name,source=record.get('source',''),category=record.get('category','unknown'),
         category_quote=record.get('quote',''),photo_page=record.get('page',''),
         photo_url=record.get('photo',''),permission_quote=record.get('grant',''))
     checked=_check(row,need_photo,pages,batch)
+    if checked.get('pending') == _TEMPORARY:
+        return checked
     if any(record.get(field) and record[field] != checked.get(field)
            for field in ('identity_signature', 'identity_name', 'identity_aliases')):
         return dict(pending=web.AMBIGUOUS_HOLD)
@@ -219,6 +226,8 @@ def approved_path(name, path, record, *, batch=None):
         if path != batch.path(checked['photo']):
             return False, '公式配布写真が更新されているため、保存済み写真の再確認が必要です'
     except Exception:
+        if batch.temporary(checked['photo'], image=True):
+            return False, _TEMPORARY
         return False, '公式写真の取得・検品を再確認できません'
     return True, ''
 
@@ -566,7 +575,8 @@ def prepare(event, names, settings, *, batch):
                 records[n].pop("pending", None)
             except Exception:
                 records[n].pop('path', None)
-                records[n]["pending"] = "画像取得・検品失敗"
+                temporary = batch.temporary(pending[n]['photo'], image=True)
+                records[n]["pending"] = _TEMPORARY if temporary else "画像取得・検品失敗"
 
 
 def register(name, path, evidence=None):
@@ -578,39 +588,121 @@ def register(name, path, evidence=None):
     return _record(name, path, evidence)
 
 
+def _registration_keys(name, evidence):
+    """An official spelling can veto a duplicate, never select a different row."""
+    if evidence is not None and not isinstance(evidence, dict):
+        return set()
+    aliases = (evidence or {}).get("identity_aliases", [])
+    primary = (evidence or {}).get("identity_name") or name
+    if not isinstance(aliases, (list, tuple)):
+        return set()
+    spellings = [name, primary, *aliases]
+    if any(not isinstance(value, str) for value in spellings):
+        return set()
+    keys = {key(value) for value in spellings}
+    return keys if "" not in keys else set()
+
+
+def _saved_alias_conflict(db, catalogue, name, evidence):
+    """A prior winner may have registered an alias absent from today's page.
+
+    Saved project evidence is a veto only. Bind it to the actual catalogue
+    name and automatic photo, never to a co-billed act or a reused URL.
+    """
+    import json
+
+    from sqlalchemy import or_
+
+    from database import TimetableProject as Project
+
+    primary = evidence.get("identity_name")
+    if not primary:
+        return False
+    registered = {
+        (artist.name, artist.image_filename)
+        for artist in catalogue
+        if artist.name != name and (artist.image_filename or "").startswith("artist_research/")
+    }
+    if not registered:
+        return False
+    # Both project serializers persist normalized identity keys. Filter in SQL
+    # before decoding, accounting for literal Unicode and JSON escapes.
+    primary = key(primary)
+    tokens = {json.dumps(primary, ensure_ascii=escape) for escape in (True, False)}
+    projects = db.query(Project.settings_json).filter(
+        or_(*(Project.settings_json.contains(token, autoescape=True) for token in tokens))
+    )
+    for (raw,) in projects.yield_per(32):
+        try:
+            settings = json.loads(raw)
+            records = settings.get(META)
+            photos = settings.get("artist_photos")
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if not isinstance(records, dict) or not isinstance(photos, dict):
+            continue
+        for other, record in records.items():
+            path = photos.get(other)
+            if (isinstance(path, str) and (other, path) in registered
+                    and isinstance(record, dict) and record.get("path") == path
+                    and record.get("input_name") == other
+                    and primary in _registration_keys(other, record)):
+                return True
+    return False
+
+
 def _record(name, path, evidence):
     """Recheck the catalogue under lock. Never restore or overwrite a photo."""
-    from sqlalchemy import text
+    from sqlalchemy import or_, text, update
 
     from database import Artist, SessionLocal
     from repositories import artist_repo
+    from services.line_production_save import begin_write
 
-    # A verified alias may authorize a project photo, never a second artist
-    # record. Lock all spellings in a deterministic order, including the primary.
-    keys = {key(name), *(evidence or {}).get('identity_aliases', [])}
+    conflict = "表記・登録履歴を確認"
+    keys = _registration_keys(name, evidence)
+    if not keys:
+        return conflict
     with SessionLocal() as db:
-        if db.bind.dialect.name == "postgresql":
+        if begin_write(db, Artist) == "postgresql":
+            # Overlapping official names must all be acquired in the same order.
             for spelling in sorted(keys):
                 db.execute(
                     text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
                     {"name": "line-artist:" + spelling},
                 )
-        candidates = [
-            a
-            for a in artist_repo.list_artists(db, include_deleted=True)
-            if key(a.name) in keys
-        ]
+        catalogue = artist_repo.list_artists(db, include_deleted=True)
+        candidates = [a for a in catalogue if key(a.name) in keys]
         if candidates:
             if len(candidates) != 1 or candidates[0].name != name or candidates[0].is_deleted:
-                return "表記・登録履歴を確認"
-            artist = db.query(Artist).filter(Artist.id == candidates[0].id).with_for_update().one()
-            if artist.name != name or artist.is_deleted or artist.image_filename:
+                return conflict
+            if candidates[0].image_filename:
                 return "既存画像を維持"
-            if evidence is None: return '保留（現行判定で確認した写真の根拠が必要です）'
-            artist.image_filename = path
+        if not evidence:
+            return "保留（現行判定で確認した写真の根拠が必要です）"
+        if _saved_alias_conflict(db, catalogue, name, evidence):
+            return conflict
+        if candidates:
+            # An editor need not take the advisory lock. Only count an addition
+            # if this statement actually claimed the still-empty, live row.
+            claimed = db.execute(
+                update(Artist)
+                .where(
+                    Artist.id == candidates[0].id,
+                    Artist.name == name,
+                    Artist.is_deleted.is_(False),
+                    or_(Artist.image_filename.is_(None), Artist.image_filename == ""),
+                )
+                .values(image_filename=path)
+                .execution_options(synchronize_session=False)
+            )
+            if claimed.rowcount != 1:
+                current = artist_repo.get_artist(db, candidates[0].id)
+                if current and current.name == name and not current.is_deleted and current.image_filename:
+                    return "既存画像を維持"
+                return conflict
             result = "写真追加"
         else:
-            if evidence is None: return '保留（現行判定で確認した写真の根拠が必要です）'
             artist_repo.create_artist(db, name, path)
             result = "新規登録"
         db.commit()

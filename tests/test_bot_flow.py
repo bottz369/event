@@ -243,9 +243,14 @@ def _stub_generation(monkeypatch, results):
 
 
 def _stub_storage(monkeypatch):
-    monkeypatch.setattr(bm, "upload_generated_png",
-                        lambda png, pid, variant, now=None: "https://cdn.invalid/%d_%s.png" % (pid, variant))
-    monkeypatch.setattr(bm, "build_preview_png", lambda png, max_edge=240: b"PREVIEW")
+    store = {}
+
+    def put(png, pid, variant, now=None):
+        store[pid, variant] = png
+        # Preserve the asserted client-facing URL for this unit fixture.
+        return "https://cdn.invalid/%d_%s.png" % (pid, variant.rsplit('_', 1)[0])
+    monkeypatch.setattr(bm, "upload_generated_png", put)
+    monkeypatch.setattr(bm, "read_generated_png", lambda url, pid, key: store[pid, key])
 
 
 def test_flyer_set_returns_two_images_and_merged_failures(monkeypatch, render_source):
@@ -264,7 +269,9 @@ def test_flyer_set_returns_two_images_and_merged_failures(monkeypatch, render_so
 
 
 def test_flyer_set_skips_unavailable_variant(monkeypatch, render_source):
-    """★片方が生成不能(None)なら、その variant はスキップして残りを返す。"""
+    """明示的に時間割が未提供のときだけ、グリッド単体を配布できる。"""
+    from services import project_previews as pp
+    monkeypatch.setattr(pp, 'delivery_source', lambda _: ('fixture-revision', {'production_timetable_pending': True}))
     _stub_generation(monkeypatch, {"grid": (b"GRIDPNG", []), "tt": (None, [])})
     _stub_storage(monkeypatch)
 
@@ -282,7 +289,7 @@ def test_flyer_set_returns_empty_when_all_fail(monkeypatch, render_source):
 
 
 def test_flyer_set_survives_generation_exception(monkeypatch, render_source):
-    """生成が例外でも Webhook を落とさず、もう片方を返す。"""
+    """生成例外を通常の単体依頼と誤認せず、配布せずに理由を返す。"""
     import services.generation_service as gs
 
     def _fake(pid, variant="grid", failures=None):
@@ -292,9 +299,10 @@ def test_flyer_set_survives_generation_exception(monkeypatch, render_source):
 
     monkeypatch.setattr(gs, "render_flyer_png_for_project", _fake)
     _stub_storage(monkeypatch)
-    msgs, _ = bm.render_flyer_set_for_project(39)
-    assert len(msgs) == 1
-    assert msgs[0]["originalContentUrl"].endswith("_tt.png")
+    msgs, issues = bm.render_flyer_set_for_project(39)
+    assert len(msgs) == 0
+    assert issues == [dict(kind='project_output', reason='incomplete')]
+    assert '配布を中止' in bm.build_failure_notice(issues)
 
 
 def test_flyer_set_skips_when_upload_fails(monkeypatch, render_source):

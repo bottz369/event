@@ -207,7 +207,12 @@ def require_current(payload, settings, *, db=None):
 
 def prepare(images, settings=None):
     """Upload immutable original PNGs only on explicit generation/save, never browse."""
+    return _prepare_originals(images, settings, staged=False)
+
+
+def _prepare_originals(images, settings, *, staged):
     from database import upload_image_to_supabase
+    from services import private_delivery
     from services.image_quality import validate_output
     if set(images) != {'grid', 'tt'} or any(images[k] is None for k in ('grid', 'tt')):
         raise ValueError('フライヤーセット2種が揃っていません。')
@@ -222,14 +227,29 @@ def prepare(images, settings=None):
     if not payload or set(payload['images']) != set(blobs):
         raise OutputStorageError('プレビューを作成できません。再生成してください。')
     context = {} if settings is None else settings
+    if not staged:
+        require_current(payload, context)
+    if private_delivery.configured():
+        # A private deployment must never duplicate the bytes in the public
+        # download bucket. Keep the watermarked DB preview for the editor.
+        return payload
     originals = {}
     for kind in ('grid', 'tt'):
-        require_current(payload, context)
         filename = f"project_outputs/{payload['png_sha256'][kind]}/{kind}.png"
-        if not upload_image_to_supabase(io.BytesIO(blobs[kind]), filename):
+        stored = upload_image_to_supabase(io.BytesIO(blobs[kind]), filename)
+        if not stored:
             raise OutputStorageError('ダウンロード用画像の保管に失敗しました。再度保存してください。')
-        originals[kind] = filename
-    require_current(payload, context)
+        originals[kind] = stored
+    for kind, path in originals.items():
+        if path != f"project_outputs/{payload['png_sha256'][kind]}/{kind}.png":
+            raise OutputStorageError('完成画像の保管先を確認できません。')
+    if staged:
+        from services.output_integrity import read_back
+        for kind, path in originals.items():
+            if read_back(path) != blobs[kind]:
+                raise OutputStorageError('完成画像の保管内容が一致しません。')
+    else:
+        require_current(payload, context)
     payload['originals'] = originals
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
@@ -266,11 +286,18 @@ def prepare_for_settings(images, settings, rendered=None):
 
 
 def _downloads(payload, project_id):
-    if not payload.get('originals'):
+    from services import private_delivery
+    if not payload.get('originals') or private_delivery.configured():
         return {}
     from database import get_image_url
     try:
         files = payload.get('originals', {})
+        if not _legacy(payload):
+            hashes = payload.get('png_sha256', {})
+            if set(files) != {'grid', 'tt'} or any(
+                    path != f'project_outputs/{hashes.get(kind)}/{kind}.png'
+                    for kind, path in files.items()):
+                return {}
         return {kind: get_image_url(path) + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
                 for kind, path in files.items() if kind in ('grid', 'tt') and isinstance(path, str)
                 and re.fullmatch(r'project_outputs/[a-f0-9]{64}/' + kind + r'\.png', path)}
@@ -298,6 +325,11 @@ def revision(project):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
 
 
+class _DeliverySettings(dict):
+    """Output intent resolved from the same transaction, never persisted."""
+    grid_only = False
+
+
 def delivery_source(project_id):
     """Read project and rows together. Release the connection before HTTP."""
     from database import SessionLocal
@@ -307,11 +339,16 @@ def delivery_source(project_id):
         project = project_repo.get_project(db, project_id)
         if project is None:
             raise SourceChanged('対象の公演を確認できません。')
-        value = fingerprint(project, timetable_repo.load_rows(db, project_id))
-        return value, _object(project.settings_json or '{}')
+        rows = timetable_repo.load_rows(db, project_id)
+        settings = _DeliverySettings(_object(project.settings_json or '{}'))
+        from services.free_flyer import KEY as free_key
+        from models.event_format import options
+        settings.grid_only = (free_key in _object(project.flyer_json or '{}')
+                              or not rows and not options(settings).get('enabled'))
+        return fingerprint(project, rows), settings
 
 
-def save(project_id, images, expected_revision=None, *, settings=None, expected_source=None):
+def save(project_id, images, expected_revision=None, *, settings=None, expected_source=None, staged=False):
     """Atomically publish thumbnails + both stored originals after saved-project rendering."""
     from database import SessionLocal
     from repositories import project_repo, timetable_repo
@@ -336,7 +373,12 @@ def save(project_id, images, expected_revision=None, *, settings=None, expected_
         # Release the read transaction during verification and immutable uploads.
         db.rollback()
         # This path publishes a fresh DB render, not a cached production package.
-        payload = prepare(images, saved) if saved.get('artist_photos') else prepare(images)
+        if staged and expected_source:
+            # Called within a live-checked delivery. Both storage writes are
+            # provisional until require_current below, inside the same transaction.
+            payload = _prepare_originals(images, saved, staged=True)
+        else:
+            payload = prepare(images, saved) if saved.get('artist_photos') else prepare(images)
         db.refresh(project, with_for_update=True)
         if (getattr(project, 'settings_json', None) != raw
                 or expected_revision is not None and revision(project) != expected_revision):

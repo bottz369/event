@@ -21,7 +21,12 @@ if [ -n "${BOT_TEST_PYTHON:-}" ]; then
   "$BOT_TEST_PYTHON" -m pytest checks/test_artist_automation.py checks/test_artist_evidence.py -q --disable-warnings
   "$BOT_TEST_PYTHON" -m pytest checks/test_artist_source_scope.py checks/test_artist_boundaries.py checks/test_artist_pipeline.py checks/test_render_resolution.py checks/test_preview_provenance.py -q --disable-warnings
   "$BOT_TEST_PYTHON" -m pytest checks/test_photo_terms.py checks/test_artist_continuation.py checks/test_artist_storage.py checks/test_final_layout.py checks/test_delivery_guards.py -q --disable-warnings
+  "$BOT_TEST_PYTHON" -m pytest checks/test_rights_qa3.py checks/test_fetch_qa3.py checks/test_concurrent_qa3.py -q --disable-warnings
+  "$BOT_TEST_PYTHON" -m pytest checks/test_delivery_qa3.py checks/test_private_qa3.py -q --disable-warnings
+  # Keep native rendering independent of the Bot tests' Streamlit import stubs.
+  "$BOT_TEST_PYTHON" -m pytest checks/test_large_cast_qa3.py -q --disable-warnings
   if [ -n "${EVENT_APP_TEST_PG:-}" ]; then
+    "$BOT_TEST_PYTHON" -m pytest checks/test_concurrent_pg_qa3.py -q --disable-warnings
     "$BOT_TEST_PYTHON" -m pytest checks/test_artist_pg_concurrency.py -q --disable-warnings
   fi
 fi

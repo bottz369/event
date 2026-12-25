@@ -37,9 +37,11 @@ def test_batch_is_atomic(monkeypatch, verified, route, timing):
     state = staged(package)
     session = wizard.Session(stage='preview', package=package)
     uploads = []
+    store = {}
 
     def upload(data, project_id, variant):
         uploads.append(variant)
+        store[variant] = data
         if len(uploads) == timing:
             block(source)
         if len(uploads) == 3:
@@ -55,7 +57,8 @@ def test_batch_is_atomic(monkeypatch, verified, route, timing):
         return 'https://cdn.invalid/' + variant
 
     transport = SimpleNamespace(build_image_message=main.build_image_message,
-                                build_preview_png=main.build_preview_png, upload_generated_png=upload)
+                                build_preview_png=main.build_preview_png, upload_generated_png=upload,
+                                read_generated_png=lambda url, pid, name: store[name])
     monkeypatch.setattr(wizard, '_transport', lambda: transport)
     reply = wizard._status(session) if route == 'wizard' else chat._status(state)
     images = [m for m in reply if m['type'] == 'image']

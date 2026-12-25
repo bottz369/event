@@ -32,7 +32,9 @@ def isolated(monkeypatch):
     monkeypatch.setattr(chat.store,'save',lambda owner,secret,state,slot='draft':memory.update({owner+':'+slot:deepcopy(state)}))
     monkeypatch.setattr(chat.store,'load',lambda owner,secret,slot='draft':deepcopy(memory.get(owner+':'+slot)))
     transport=SimpleNamespace(reply_messages=Mock(),upload_generated_png=Mock(return_value='https://example.com/image.png'),
-        build_image_message=main.build_image_message,build_preview_png=Mock(return_value=b'preview'))
+        build_image_message=main.build_image_message,build_preview_png=main.build_preview_png)
+    from checks.image_fixture import memory_delivery
+    memory_delivery(transport)
     monkeypatch.setattr(chat.transport,'_transport',lambda:transport)
     push=Mock(return_value=True);monkeypatch.setattr(chat.transport,'_push',push)
     monkeypatch.setattr(chat.transport,'_credentials',lambda:('key','owner','owner'))

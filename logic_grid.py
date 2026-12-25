@@ -427,7 +427,7 @@ def resolve_font_path(font_path_input):
     
     return None
 
-def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_counts=None, is_brick_mode=True, alignment="center", failures=None, photo_offsets=None):
+def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_counts=None, is_brick_mode=True, alignment="center", failures=None, photo_offsets=None, *, auto_grid=False):
     """
     grid画像を生成する
     """
@@ -449,8 +449,14 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
     # Phase 3 P2: アー写画像を並列取得 (取得フェーズと加工フェーズの分離・出力不変)
     image_cache = _fetch_grid_images_parallel(target_artists, failures=failures)
 
-    # 行指定がない場合の安全策
-    if not row_counts: row_counts = [5] * 10
+    # A saved recipe ending in a solo act can look exactly like a five-wide
+    # fallback. Only the caller knows whether that row was explicitly chosen.
+    if not row_counts and total_images > 5:
+        from services.production_layout import automatic_grid_counts
+        row_counts = automatic_grid_counts(total_images)
+        auto_grid = True
+    if not row_counts:
+        row_counts = [5] * 10
 
     # 1. アーティストリストを行ごとに分割する
     rows_data = []
@@ -482,11 +488,14 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
     row_configs = []
     total_canvas_height = MARGIN 
 
-    for chunk in rows_data:
+    for row_index, chunk in enumerate(rows_data):
         count = len(chunk)
         if count == 0: continue
-        
-        if is_brick_mode:
+
+        # The editor previews overflow in groups of five. Keep those breaks,
+        # but never stretch a partial *unspecified* row into a headline act.
+        overflow = row_index >= len(row_counts) and total_images > 25
+        if is_brick_mode or auto_grid or overflow:
             # レンガモード
             this_w = int(TILE_WIDTH)
             scale = 1.0 
@@ -508,7 +517,8 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
 
         this_h = int(TILE_HEIGHT * scale)
         this_th = int(TEXT_AREA_HEIGHT * scale)
-        this_font_max = int(MAX_FONT_SIZE * scale)
+        # Use more of the existing 160 px name strip on dense, equal cards.
+        this_font_max = 104 if auto_grid and total_images > 25 else int(MAX_FONT_SIZE * scale)
         
         row_configs.append({
             "artists": chunk,
@@ -618,8 +628,8 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
                 bbox = draw.textbbox((0, 0), artist_name, font=target_font)
                 text_w = bbox[2] - bbox[0]
                 
-                if text_w < (w - 10):
-                    break 
+                if text_w < (w - 10) and (not auto_grid or bbox[3] - bbox[1] <= th - 8):
+                    break
                 
                 current_font_size -= 2 
 
@@ -627,13 +637,21 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
                 bbox = draw.textbbox((0, 0), artist_name, font=target_font)
                 text_w = bbox[2] - bbox[0]
                 text_h = bbox[3] - bbox[1]
-                
+
                 text_x = x + (w - text_w) / 2
+                if auto_grid:
+                    if text_w > w - 10 or text_h > th - 8:
+                        raise ValueError("label exceeds card")
+                    if size := getattr(target_font, 'size', None):
+                        canvas.info['min_label_size'] = min(size, canvas.info.get('min_label_size', size))
+                    text_x -= bbox[0]
                 text_y = text_bg_y + (th - text_h) / 2 - bbox[1]
                 
                 draw.text((text_x, text_y), artist_name, fill="black", font=target_font)
-            except Exception:
-                pass
+            except Exception as exc:
+                if auto_grid:
+                    from services.production_layout import LayoutError
+                    raise LayoutError('出演者名を枠内に描画できません。行の枚数や改行を調整してください。') from exc
         
         current_y += (h + th + MARGIN)
 

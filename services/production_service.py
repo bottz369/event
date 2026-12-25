@@ -116,6 +116,12 @@ def compile_plan(event,raw_parts,aliases=None,show_transitions=False):
     grid_rows=min(5,max(1,math.ceil(count/5)))
     per_row,remainder=divmod(count,grid_rows)
     row_counts=[per_row]*(grid_rows-remainder)+[per_row+1]*remainder
+    # Preserve ordinary recipes. For large new shows avoid the five-row
+    # ceiling, which compresses the names into very narrow cells.
+    if count > 30:
+        from services.production_layout import automatic_grid_counts
+        row_counts = automatic_grid_counts(count)
+        grid_rows = len(row_counts)
     draft=ProjectDraft(title=event['event_name'].strip(),subtitle=str(event.get('subtitle') or ''),event_date=event_date,
         venue_name=event['venue'].strip(),venue_url=str(event.get('venue_url') or ''),
         open_time=first['open_time'],start_time=first['start_time'],goods_start_offset=0,
@@ -204,12 +210,14 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
         from services.comingsoon import resolve_public_artists
         artists=resolve_public_artists(build_grid_order_from_rows(rows), rows, failures=failures)
         counts=[int(n) for n in str(project.grid_settings.get('row_counts_str') or '').split(',') if n.strip()]
+        auto_grid = not counts and len(artists) > 5
         if not counts:
-            counts = [5] * (len(artists)//5) + ([len(artists)%5] if len(artists)%5 else [])
+            counts = layout.automatic_grid_counts(len(artists))
         grid_font=font_service.ensure_font_path(project.settings.get('grid_font') or 'keifont.ttf')
         tt_font=font_service.ensure_font_path(project.settings.get('tt_font') or 'keifont.ttf')
         if not grid_font or not tt_font:raise ValueError('テンプレートのフォントを準備できませんでした。')
         sources['grid']=generate_grid_image(artists,'',font_path=grid_font,row_counts=counts,
+            auto_grid=auto_grid,
             is_brick_mode=project.grid_settings.get('layout_mode')=='レンガ (サイズ統一)',
             alignment={'左揃え':'left','右揃え':'right'}.get(project.grid_settings.get('alignment'),'center'),failures=failures,
             **({'photo_offsets':project.grid_settings['photo_offsets']} if project.grid_settings.get('photo_offsets') else {}))

@@ -27,7 +27,9 @@ def isolated(monkeypatch):
     monkeypatch.setattr(ai,'_spawn',lambda work:work())
     transport=SimpleNamespace(reply_text=Mock(),reply_messages=Mock(),
         upload_generated_png=Mock(return_value='https://example.com/a.png'),
-        build_preview_png=Mock(return_value=b'preview'),build_image_message=main.build_image_message)
+        build_preview_png=main.build_preview_png,build_image_message=main.build_image_message)
+    from checks.image_fixture import memory_delivery
+    memory_delivery(transport)
     monkeypatch.setattr(ai,'_transport',lambda:transport)
     push=Mock(return_value=True);monkeypatch.setattr(ai,'_push',push)
     monkeypatch.setattr(ai,'_credentials',lambda:('key','code','code'))

@@ -135,6 +135,8 @@ def seed(home, port, password):
                 c.exec_driver_sql(f"GRANT SELECT ON ALL TABLES IN SCHEMA public TO {READER}")
             else:
                 c.exec_driver_sql(f"GRANT SELECT, INSERT ON artists, projects_v4 TO {WRITER}")
+                c.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE ON timetable_rows TO {WRITER}")
+                c.exec_driver_sql(f"GRANT UPDATE ON projects_v4 TO {WRITER}")
                 c.exec_driver_sql(f"GRANT UPDATE (image_filename) ON artists TO {WRITER}")
                 c.exec_driver_sql(f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {WRITER}")
         engine.dispose()

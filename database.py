@@ -188,14 +188,29 @@ def get_db():
         db.close()
 
 def upload_image_to_supabase(file_obj, filename):
-    # Automatic photos are immutable, content-addressed objects. Even racing
-    # uploads must not overwrite an existing photo with different bytes.
-    immutable = filename.startswith("artist_research/")
+    try:
+        bucket = supabase.storage.from_(BUCKET_NAME)
+    except Exception:
+        logger.warning("Image storage unavailable")
+        return None
+    return _store_image(file_obj, filename, bucket)
+
+
+def _store_image(file_obj, filename, bucket):
+    # Generated project originals share the automatic photo immutability rule.
+    # Even racing uploads must not replace an existing object.
+    file_bytes = None
+    output = filename.startswith("project_outputs/")
+    immutable = output or filename.startswith("artist_research/")
     try:
         file_bytes = file_obj.getvalue()
         if immutable:
             import hashlib
-            if filename != "artist_research/" + hashlib.sha256(file_bytes).hexdigest() + ".jpg":
+            digest = hashlib.sha256(file_bytes).hexdigest()
+            if output:
+                if filename not in {f"project_outputs/{digest}/{k}.png" for k in ("grid", "tt")}:
+                    return None
+            elif filename != "artist_research/" + digest + ".jpg":
                 return None
         content_type = "image/png"
         lower_name = filename.lower()
@@ -206,21 +221,23 @@ def upload_image_to_supabase(file_obj, filename):
         
         # ファイル名をURLエンコード等はせず、そのままアップロード
         # (Supabase側で保存される名前とDBの名前を一致させるため)
-        res = supabase.storage.from_(BUCKET_NAME).upload(
+        bucket.upload(
             path=filename,
             file=file_bytes,
             file_options={"content-type": content_type, "upsert": "false" if immutable else "true"}
         )
+        if output and bucket.download(filename) != file_bytes:
+            return None
         return filename
     except Exception as e:
         if immutable:
             try:
-                previous = supabase.storage.from_(BUCKET_NAME).download(filename)
-                if previous == file_bytes:
+                previous = bucket.download(filename)
+                if isinstance(file_bytes, bytes) and previous == file_bytes:
                     return filename
             except Exception:
                 pass
-            logger.warning("Automatic photo storage unavailable or conflicting")
+            logger.warning("Immutable image storage unavailable or conflicting")
             return None
         if st is not None:
             st.error(f"画像アップロードエラー: {e}")

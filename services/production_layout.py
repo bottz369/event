@@ -47,8 +47,23 @@ def require_valid(meta, minimum_height=0):
         raise LayoutError('配置の検査を通過しませんでした：' + '、'.join(errors[:4]))
 
 
+def automatic_grid_counts(artists):
+    """Balance unspecified rows, retaining the usual row count up to 25 acts.
+
+    A tile with gutters is 825 × 635. A roughly 5:3 content frame therefore
+    fits about 1.28 times as many columns as rows. Fill longer rows first.
+    """
+    if not artists:
+        return []
+    rows = math.ceil(artists / 5) if artists <= 25 else round(math.sqrt(artists * 825 / (635 * (5 / 3))))
+    per_row, extra = divmod(artists, rows)
+    return [per_row + 1] * extra + [per_row] * (rows - extra)
+
+
 def grid_height(artists, counts):
     """Mirror grid row capacity (including overflow rows of five)."""
+    if not counts:
+        counts = automatic_grid_counts(artists)
     rows = 0
     for capacity in counts or ():
         if artists <= 0:

@@ -303,9 +303,11 @@ def reply_messages(
     """
     if not reply_token or not messages:
         return
+    from bot.image_delivery import handoff
     if len(messages) > 5:
         logger.warning("too many messages (%d); truncating to 5", len(messages))
         messages = messages[:5]
+    messages = handoff(messages)
     try:
         resp = requests.post(
             LINE_REPLY_ENDPOINT,
@@ -317,7 +319,7 @@ def reply_messages(
             timeout=timeout,
         )
         if resp.status_code >= 300:
-            logger.warning("reply failed: %s %s", resp.status_code, resp.text[:200])
+            logger.warning("reply failed: %s", resp.status_code)
     except Exception as e:  # 通知失敗で Webhook を落とさない
         logger.warning("reply request error: %s", e)
 
@@ -560,8 +562,8 @@ def build_artist_quickreply(
 def upload_generated_png(png: bytes, project_id: int, variant: str, now: Optional[float] = None) -> Optional[str]:
     """生成 PNG を Storage に上げ、公開 URL を返す。失敗は None。
 
-    ★キーは (project_id, variant) 固定で毎回上書きする(生成物が無限に増えないように)。
-      その代わり CDN / LINE 側のキャッシュを避けるため、返す URL に ?t=<epoch> を付ける。
+    配布セットは variant に生成IDを含め、検証したURLをそのまま返す。
+    単体の旧呼び出しには従来どおり ?t=<epoch> を付ける。
     DB には何も書かない(Storage のみ)。
     """
     from database import get_image_url, upload_image_to_supabase  # 遅延 import(env 非依存維持)
@@ -571,7 +573,7 @@ def upload_generated_png(png: bytes, project_id: int, variant: str, now: Optiona
         from services.image_quality import validate_output
         validate_output(png)
         saved = upload_image_to_supabase(_NamedBytesIO(png, "flyer_%s.png" % variant), filename)
-        if not saved:
+        if saved != filename:
             logger.warning("generated image upload failed: %s", filename)
             return None
         url = get_image_url(saved)
@@ -581,9 +583,17 @@ def upload_generated_png(png: bytes, project_id: int, variant: str, now: Optiona
     except Exception as e:
         logger.warning("generated image validation/upload failed: %s", type(e).__name__)
         return None
+    import re
+    if re.search(r'_[0-9a-f]{32}$', variant):
+        return url
     stamp = int(now if now is not None else time.time())
     sep = "&" if "?" in url else "?"
     return "%s%st=%d" % (url, sep, stamp)
+
+
+def read_generated_png(url, project_id, variant):
+    from services.output_integrity import read_back
+    return read_back(f"generated/{int(project_id)}/flyer_{variant}.png", url)
 
 
 def build_preview_png(png: bytes, max_edge: int = 240) -> bytes:
@@ -621,7 +631,7 @@ FLYER_VARIANTS = ("grid", "tt")
 _VARIANT_LABEL = {"grid": "アー写グリッド版", "tt": "タイムテーブル版"}
 
 
-def _render_project_images(project_id, *, draft):
+def _render_project_images(project_id, *, draft, retry_version=None):
     """Finish rendering both variants before exposing any URL, then verify as a batch."""
     import sys
     from bot import image_delivery
@@ -641,8 +651,22 @@ def _render_project_images(project_id, *, draft):
     try:
         # One pair uses one set of photo choices and storage holds. Each
         # publication check below obtains fresh evidence outside this scope.
-        with render_context(settings):
-            for variant in (DRAFT_VARIANTS if draft else FLYER_VARIANTS):
+        grid_only = settings.get('production_timetable_pending') is True or getattr(settings, 'grid_only', False)
+        required = ('grid',) if grid_only else (DRAFT_VARIANTS if draft else FLYER_VARIANTS)
+        with render_context(settings) as approved:
+            visible = settings
+            omitted = []
+            if retry_version is not None:
+                # Only a fresh render with fewer automatic photos may replace
+                # a blocked result. Never retry a stale edit or a failed upload.
+                omitted = [n for n, path in signature['photos'].items()
+                           if path.startswith('artist_research/') and n not in approved]
+                if version != retry_version or not omitted:
+                    return [], [dict(kind='project_output', reason='source_changed')]
+                visible = dict(settings, artist_photos=approved)
+            elif signature['photos'] != approved:
+                return [], [dict(kind='project_output', reason='source_changed', retry_version=version)]
+            for variant in required:
                 try:
                     if draft:
                         render = (gen.render_grid_png_for_project if variant == 'grid'
@@ -662,37 +686,55 @@ def _render_project_images(project_id, *, draft):
     except Exception:
         failures.append(dict(kind='project_output', reason='source_changed'))
         return [], failures
-    if not originals:
-        return [], failures
-
-    def current():
-        latest, context = pp.delivery_source(project_id)
-        return latest == version and pp.sources_current(context, signature)
-
-    def save(images):
-        if not pp.save(project_id, images, settings=settings, expected_source=version):
-            raise pp.OutputStorageError('画像を保存できませんでした。')
-
-    # Keep the existing single-variant fallback for manual projects. A failed
-    # automatic pair must never leave a partial delivery or replace a good pair.
-    protected = bool(signature['evidence'])
-    if protected and len(originals) != 2:
+    if set(originals) != set(required):
         failures.append(dict(kind='project_output', reason='incomplete'))
         return [], failures
+
+    shown = pp.source_signature(visible)
+    protected = bool(shown['evidence'])
+
+    def unchanged():
+        latest, context = pp.delivery_source(project_id)
+        return latest == version and pp.source_signature(context) == signature
+
+    def current():
+        return pp.sources_current(visible, shown)
+
+    def save(images):
+        if not pp.save(project_id, images, settings=settings, expected_source=version, staged=True):
+            raise pp.OutputStorageError('画像を保存できませんでした。')
+
     prefix = 'draft_' if draft else ''
     names = {k: (prefix+k, prefix+k+'_preview') for k in originals}
     try:
         messages = image_delivery.stage(
             sys.modules[__name__], originals, project_id, names, current,
-            automatic=protected, finalize=save if not draft and len(originals) == 2 else None)
+            automatic=protected, local=unchanged, version=version, settings=visible,
+            finalize=save if not draft and not omitted and len(originals) == 2 else None)
+        if omitted:
+            failures.insert(0, dict(kind='project_output', reason='substitute', artists=omitted))
         return messages, failures
     except (pp.SourceChanged, image_delivery.DeliveryHeld) as exc:
         reason = 'upload_failed' if str(exc) == image_delivery.UPLOAD else 'source_changed'
     except Exception as exc:
         logger.warning('Publication stopped for %s: %s', project_id, type(exc).__name__)
         reason = 'save_failed'
-    failures.append(dict(kind='project_output', reason=reason))
+    issue = dict(kind='project_output', reason=reason)
+    if protected and reason == 'source_changed' and retry_version is None:
+        issue['retry_version'] = version
+    failures.append(issue)
     return [], failures
+
+
+def _deliverable_set(project_id, *, draft):
+    """Never return the first blocked pair. Try once with only valid material."""
+    render = render_draft_set_for_project if draft else render_flyer_set_for_project
+    messages, failures = render(project_id)
+    if not messages:
+        for failure in failures:
+            if failure.get('reason') == 'source_changed' and failure.get('retry_version'):
+                return _render_project_images(project_id, draft=draft, retry_version=failure['retry_version'])
+    return messages, failures
 
 
 def render_flyer_set_for_project(project_id: int) -> Tuple[List[dict], List[dict]]:
@@ -811,6 +853,8 @@ def build_failure_notice(failures: List[dict]) -> Optional[str]:
             from bot import image_delivery
             blocks.append({
                 'source_changed': image_delivery.RECHECK,
+                'substitute': ('アー写の最新の利用条件・取得状況を確認できず、次の出演者だけを代替表示にして作り直しました。'
+                               + ' / '.join(failure.get('artists', [])) + '。保存済みの公演は変更していません。'),
                 'upload_failed': image_delivery.UPLOAD,
                 'incomplete': '画像が揃わなかったため、配布を中止しました。',
                 'layout': '文字の重なりや配置を確認できなかったため、配布を中止しました。',
@@ -1218,7 +1262,7 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
         intake_draft_store.delete_draft(draft_id)
 
         report = auto.finish(data["_research_settings"], data["artists"]) if automatic else ""
-        messages, failures = render_draft_set_for_project(pid)
+        messages, failures = _deliverable_set(pid, draft=True)
         notice = build_created_notice(
             pid,
             artists=len(data.get("artists") or []),
@@ -1448,7 +1492,7 @@ def _update_photo_and_reply(project_id: int, artist: str, message_id: str,
 
     # 更新できたら、そのまま選択済みイベントの 2 枚を作って同じ reply にまとめる。
     try:
-        images, failures = render_flyer_set_for_project(project_id)
+        images, failures = _deliverable_set(project_id, draft=False)
     except Exception as e:
         logger.error("regenerate after update failed: pid=%s: %s", project_id, e, exc_info=True)
         images, failures = [], []
@@ -1518,7 +1562,7 @@ def _register_artist_and_reply(project_id: int, artist: str, message_id: str,
 
     # 登録できたら、そのイベントのたたき台を作り直す(黒枠が実写真に変わる)。
     try:
-        images, failures = render_draft_set_for_project(project_id)
+        images, failures = _deliverable_set(project_id, draft=True)
     except Exception as e:
         logger.error("regenerate after register failed: pid=%s: %s",
                      project_id, e, exc_info=True)
@@ -1573,7 +1617,7 @@ def _regenerate_and_reply(project_id: int, reply_token: str,
     その範囲で返す。例外は握って必ず何かを返す(無反応が一番困るため)。
     """
     try:
-        messages, failures = render_flyer_set_for_project(project_id)
+        messages, failures = _deliverable_set(project_id, draft=False)
     except Exception as e:
         logger.error("regenerate failed: pid=%s: %s", project_id, e, exc_info=True)
         reply_text(reply_token, "画像の生成に失敗しました。", config.channel_access_token)
@@ -1773,6 +1817,8 @@ def handle_event(event: dict, config: BotConfig) -> None:
 # FastAPI アプリ
 # ---------------------------------------------------------------------------
 app = FastAPI(title="BOTTZ AI LINE Bot")
+from bot.private_delivery_api import router as delivery_router
+app.include_router(delivery_router)
 app.include_router(api.router)  # /api/* read エンドポイント(API キー認証・§11.7 段階A0)
 
 

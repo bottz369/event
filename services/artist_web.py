@@ -8,6 +8,7 @@ import re
 import socket
 import ssl
 import time
+from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
 import requests
@@ -147,6 +148,31 @@ def _url(url):
     return parsed
 
 
+class TemporaryFetchError(ConnectionError):
+    """Retryable GET response. The caller owns the retry budget and wait."""
+
+    def __init__(self, status, retry_after=0):
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(f"temporary HTTP status {status}")
+
+
+def _retry_after(value):
+    """Return seconds for either Retry-After syntax without retaining headers."""
+    value = (value or "").strip()
+    if not value or len(value) > 128:
+        return 0
+    if value.isascii() and value.isdecimal():
+        return int(value)
+    try:
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is not None:
+            return max(0, when.timestamp() - time.time())
+    except (ValueError, OverflowError, TypeError):
+        pass
+    return 0
+
+
 def fetch(url, image=False):
     """Pin the validated address for this connection. No cookies, redirects or env proxies."""
     parsed = _url(url)
@@ -184,6 +210,8 @@ def fetch(url, image=False):
             decode_content=False,
         )
         try:
+            if resp.status == 429 or 500 <= resp.status < 600:
+                raise TemporaryFetchError(resp.status, _retry_after(resp.headers.get("Retry-After")))
             mime = resp.headers.get("Content-Type", "").split(";")[0].lower().strip()
             allowed = {"image/jpeg", "image/png", "image/webp"} if image else {"text/html"}
             if (
