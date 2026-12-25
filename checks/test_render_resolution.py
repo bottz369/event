@@ -44,6 +44,11 @@ def render_env(database_mock, monkeypatch):
     monkeypatch.setattr(face_framing, "_write", lambda *_: None)
 
     paths = []
+    stored = {}
+    def upload(file, path):
+        stored[path] = file.getvalue()
+        return path
+
     def url(path):
         paths.append(path)
         if path == "bad-url.jpg":
@@ -54,9 +59,10 @@ def render_env(database_mock, monkeypatch):
         path = url.removeprefix("https://storage.invalid/")
         data = {"good.jpg": BLUE, "override.jpg": GREEN, "broken.jpg": b"bad"}.get(path, WRONG)
         if path.startswith("artist_research/"):
-            data = GREEN
+            data = stored[path]
         return Mock(status_code=200, content=data)
 
+    monkeypatch.setattr(db, "upload_image_to_supabase", upload)
     monkeypatch.setattr(db, "get_image_url", url)
     monkeypatch.setattr(logic_grid, "get_image_url", url)
     monkeypatch.setattr(logic_grid.requests, "get", download)

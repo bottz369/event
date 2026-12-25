@@ -45,14 +45,15 @@ description verbatim including the act name and explicit category (女性アイ�
 from appearance, names, members or pronouns. Mixed or absent evidence: unknown.
 For a current official group publicity photograph find a public press page with the name,
 a direct current group image URL and an explicit statement allowing event promotion.
-Supply the exact Japanese permission quote and a same-host image with alt or title stating the artist and アー写 or 集合 or 宣材写真. No fan images, logos, solo shots, social
+Quote the full Japanese permission sentence including its subject. Require a same-host image with alt or title stating the artist and アー写 or 集合 or 宣材写真. No fan images, logos, solo shots, social
 avatars, watermarks, ticket sites, old or ambiguous photos. No invented links.
 Exact artist identity is required: a prefix, suffix, sibling/sub-unit, former act,
 individual member or homonymous unrelated group is not a match. Do not strip symbols
 or numbers. Aliases must be explicitly confirmed on the primary official page.
 Permission must cover this specific current group publicity photo, not a logo,
 album cover, live photograph or another act's assets. Conditional, expired,
-credit-required, no-edit/no-crop or ambiguous rights must be held for review.
+withdrawn, credit-required, no-edit/no-crop or ambiguous rights must be held for review.
+Check captions, other notices and site terms for exclusions or a disbanded act.
 Use empty strings for missing values. Return source URLs exactly as consulted."""
 MAX_IMAGE = 8 * 1024 * 1024
 
@@ -96,7 +97,8 @@ def discover(names):
     response.raise_for_status()
     payload = response.json()
     if payload.get("status") != "completed":
-        return {}
+        # An incomplete response is a failed batch, not evidence of missing acts.
+        raise ValueError('検索結果が完了していません')
     links, parts = set(), []
     for item in payload["output"]:
         if item["type"] == "web_search_call":
@@ -220,7 +222,8 @@ def category(row, page):
 
 def verified_photo(row, page):
     url = row.get('photo_url','')
-    if "?" in page.url or not image_query_allowed(url):
+    if (row.get('photo_page', page.url) != page.url or "?" in page.url
+            or not image_query_allowed(url) or not isinstance(row.get('permission_quote'), str)):
         return None
     _url(url)
     return url if not page.image_reason(row['name'],url,row.get('permission_quote','')) else None

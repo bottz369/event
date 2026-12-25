@@ -96,13 +96,43 @@ def safe_val(val):
     except (ValueError, TypeError):
         return 0
 
-def draw_text_with_shadow(base_img, text, x, y, font_path, font_size_px, max_width, fill_color, 
-                          anchor="ma", 
+def draw_text_with_shadow(base_img, text, x, y, font_path, font_size_px, max_width, fill_color,
+                          anchor="ma",
                           shadow_on=False, shadow_color="#000000", 
                           shadow_blur=0, shadow_off_x=5, shadow_off_y=5,
                           shadow_opacity=255, shadow_spread=0,
                           fallback_font_path=None, measure_only=False, layout_bounds=None):
     if not text: return 0
+    rendered = _text_layer(text, font_path, font_size_px, max_width, fill_color,
+                           shadow_on, shadow_color, shadow_blur, shadow_off_x, shadow_off_y,
+                           shadow_opacity, shadow_spread, fallback_font_path, measure_only)
+    if measure_only:
+        return rendered
+    final_layer, ink, margin, sx, sy, current_size = rendered
+    content_w, content_h = final_layer.size
+    paste_x = x - int(margin * sx)
+    paste_y = y - margin
+    if anchor == "ra":
+        paste_x = x - content_w + int(margin * sx)
+    elif anchor == "ma":
+        paste_x = x - (content_w // 2)
+    if base_img:
+        base_img.paste(final_layer, (int(paste_x), int(paste_y)), final_layer)
+    if layout_bounds is not None:
+        visible = final_layer.getbbox()
+        if visible:
+            layout_bounds.update(left=int(paste_x) + visible[0], top=int(paste_y) + visible[1],
+                                 right=int(paste_x) + visible[2], bottom=int(paste_y) + visible[3])
+        if ink:
+            layout_bounds['ink'] = dict(left=int(paste_x+ink[0]*sx), top=int(paste_y+ink[1]*sy),
+                                        right=int(paste_x+ink[2]*sx), bottom=int(paste_y+ink[3]*sy),font_size=current_size*sx)
+    return content_h - margin
+
+
+def _text_layer(text, font_path, font_size_px, max_width, fill_color,
+                shadow_on, shadow_color, shadow_blur, shadow_off_x, shadow_off_y,
+                shadow_opacity, shadow_spread, fallback_font_path, measure_only=False):
+    """Use identical raster metrics for both fit checks and painting."""
     text_str = str(text)
     
     # 数値の安全確保
@@ -189,36 +219,15 @@ def draw_text_with_shadow(base_img, text, x, y, font_path, font_size_px, max_wid
         final_layer = final_layer.resize((new_w, new_h), Image.LANCZOS)
         content_w, content_h = new_w, new_h
 
-    paste_x = x - int(margin * (content_w / canvas_w))
-    paste_y = y - margin
-    
-    if anchor == "ra":
-        paste_x = x - content_w + int(margin * (content_w / canvas_w))
-    elif anchor == "ma":
-        paste_x = x - (content_w // 2)
-    elif anchor == "la":
-        paste_x = x - int(margin * (content_w / canvas_w))
+    return final_layer, txt_img.getbbox(), margin, content_w / canvas_w, content_h / canvas_h, current_size
 
-    if base_img:
-        base_img.paste(final_layer, (int(paste_x), int(paste_y)), final_layer)
-    if layout_bounds is not None:
-        visible = final_layer.getbbox()
-        if visible:
-            layout_bounds.update(left=int(paste_x) + visible[0], top=int(paste_y) + visible[1],
-                                 right=int(paste_x) + visible[2], bottom=int(paste_y) + visible[3])
-    if layout_bounds is not None:
-        ink = txt_img.getbbox()
-        if ink:
-            sx, sy = content_w / canvas_w, content_h / canvas_h
-            layout_bounds['ink'] = dict(left=int(paste_x+ink[0]*sx), top=int(paste_y+ink[1]*sy),
-                                        right=int(paste_x+ink[2]*sx), bottom=int(paste_y+ink[3]*sy),font_size=current_size*sx)
-    return content_h - margin
 
 def draw_time_row_aligned(base_img, label, time_str, x, y, font, font_size_px, max_width, fill_color,
                           shadow_on, shadow_color, shadow_blur, shadow_off_x, shadow_off_y, fallback_font_path,
                           shadow_opacity=255, shadow_spread=0, 
                           tri_visible=True, tri_scale=1.0, tri_color=None,
-                          alignment="center", fixed_label_w=0, measure_only=False, layout_bounds=None):
+                          alignment="center", fixed_label_w=0, measure_only=False, layout_bounds=None,
+                          min_ink_top=None):
     
     # 数値の安全確保
     shadow_blur = safe_val(shadow_blur)
@@ -319,6 +328,11 @@ def draw_time_row_aligned(base_img, label, time_str, x, y, font, font_size_px, m
     
     paste_x = x - (canvas_w // 2) + margin
     paste_y = y - margin
+    # The triangle and glyphs can have different ascents. Only compensate for
+    # an actual collision, leaving the existing baseline and explicit gaps intact.
+    ink = txt_img.getbbox()
+    if ink and min_ink_top is not None:
+        paste_y = max(paste_y, min_ink_top - ink[1])
     
     if base_img:
         base_img.paste(final_layer, (int(paste_x), int(paste_y)), final_layer)
@@ -328,12 +342,11 @@ def draw_time_row_aligned(base_img, label, time_str, x, y, font, font_size_px, m
         if visible:
             layout_bounds.update(left=int(paste_x)+visible[0], top=int(paste_y)+visible[1],
                                  right=int(paste_x)+visible[2], bottom=int(paste_y)+visible[3])
-    if layout_bounds is not None:
-        ink = txt_img.getbbox()
-        if ink:
-            layout_bounds['ink'] = dict(left=int(paste_x)+ink[0], top=int(paste_y)+ink[1],
-                                        right=int(paste_x)+ink[2], bottom=int(paste_y)+ink[3])
-    return max(h_label, h_time)
+    if layout_bounds is not None and ink:
+        layout_bounds['ink'] = dict(left=int(paste_x)+ink[0], top=int(paste_y)+ink[1],
+                                    right=int(paste_x)+ink[2], bottom=int(paste_y)+ink[3],
+                                    font_size=font_size_px)
+    return max(h_label, h_time) + int(paste_y - (y - margin))
 
 # ==========================================
 # 3. フライヤー生成関数 (メインロジック)
@@ -343,13 +356,38 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
                               open_time, start_time,
                               ticket_info_list, common_notes_list,
                               system_fallback_filename="keifont.ttf",
-                              failures=None):
-    
+                              failures=None, *, check_layout=True, asset_cache=None):
+    """Only intermediate measurements may omit the final geometry check."""
+    args = dict(bg_source=bg_source, logo_source=logo_source, main_source=main_source,
+                styles=styles, date_text=date_text, venue_text=venue_text, subtitle_text=subtitle_text,
+                open_time=open_time, start_time=start_time, ticket_info_list=ticket_info_list,
+                common_notes_list=common_notes_list, system_fallback_filename=system_fallback_filename,
+                failures=failures, asset_cache={} if asset_cache is None else asset_cache)
+    if check_layout and main_source is not None:
+        from services.production_layout import finish
+        if not isinstance(main_source, Image.Image):
+            args['main_source'] = load_image(main_source)
+            if args['main_source'] is None:
+                raise ValueError('出演者の画像を読み込めませんでした。')
+        return finish(args, _compose)
+    return _compose(**args)
+
+
+def _compose(bg_source, logo_source, main_source, styles, date_text, venue_text, subtitle_text,
+             open_time, start_time, ticket_info_list, common_notes_list,
+             system_fallback_filename, failures, asset_cache):
+    def asset(source):
+        if not isinstance(source, str):
+            return source if isinstance(source, Image.Image) and source.mode == 'RGBA' else load_image(source)
+        if source not in asset_cache:
+            asset_cache[source] = load_image(source)
+        return asset_cache[source]
+
     layout_meta = {}
     CANVAS_W, CANVAS_H = 1080, 1350
     
     # 背景
-    bg_img = load_image(bg_source)
+    bg_img = asset(bg_source)
     # §5: 背景の指定があったのに読めなかったら記録する(未指定は失敗ではない)
     if bg_img is None and bg_source and failures is not None:
         failures.append({
@@ -377,13 +415,15 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
     
     # フォント
     def get_font_path(fname):
+        if not fname:
+            return None
         candidates = [fname, os.path.join(FONT_DIR, fname), os.path.join("assets", "fonts", fname), "keifont.ttf"]
         for c in candidates:
             if c and os.path.exists(c): return c
         return None
     fallback_path = get_font_path(system_fallback_filename)
 
-    # Geometry only: these observers never change the existing pixel rendering.
+    # Capture ink separately from shadows for collision checks.
     boxes = {}
     phase = 'subtitle'
     def paint_text(*args, **kwargs):
@@ -398,7 +438,7 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
         return height
 
     # メイン画像
-    main_img = load_image(main_source)
+    main_img = asset(main_source)
     if main_img:
         scale_w_pct = styles.get("content_scale_w", 100)
         scale_h_pct = styles.get("content_scale_h", 100)
@@ -415,7 +455,7 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
         boxes['main'] = [dict(left=main_x, top=main_y, right=main_x+target_w, bottom=main_y+target_h)]
 
     # --- 4. ロゴ (★影機能追加) ---
-    logo_img = load_image(logo_source)
+    logo_img = asset(logo_source)
     # §5: ロゴの指定があったのに読めなかったら記録する(未指定は失敗ではない)
     if logo_img is None and logo_source and failures is not None:
         failures.append({
@@ -587,7 +627,8 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
         time_font, s["font_size_px"], CANVAS_W, s["fill_color"],
         s["shadow_on"], s["shadow_color"], s["shadow_blur"], s["shadow_off_x"], s["shadow_off_y"], fallback_path,
         s["shadow_opacity"], s["shadow_spread"],
-        tri_visible, tri_scale, s["fill_color"], alignment, fixed_label_w
+        tri_visible, tri_scale, s["fill_color"], alignment, fixed_label_w,
+        min_ink_top=boxes['time'][0]['bottom'] + line_gap if boxes.get('time') and line_gap >= 0 else None
     )
     current_y = start_y + h1 + line_gap + h2 + styles.get("area_gap", 40)
 
@@ -628,13 +669,39 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
                    if line.strip()]
         phase = 'free_notice'
         if notices:
-            # Reserve space inside the original canvas even for older large free-text styles.
-            line_sizes = [styles.get("free_viewing_size", 40)]
+            # Measure the same layers we will paint, including font ascents,
+            # shadows and saved offsets. A multiple of the nominal point size
+            # cannot predict where the second line will end across typefaces.
+            free_lines = [("free_viewing", "観覧無料")]
             if styles.get("event_free_text"):
-                line_sizes.append(styles.get("free_note_size", 22))
-            line_sizes.extend([styles.get("free_notice_size", 20)] * len(notices))
-            needed = sum(line_sizes) * 1.1 + 5 * len(line_sizes)
-            free_font_scale = min(1.0, max(.15, (CANVAS_H - base_y - 20) / needed))
+                free_lines.append(("free_note", styles["event_free_text"]))
+            notices = [line if line.startswith("※") else "※" + line for line in notices]
+            free_lines.extend(("free_notice", line) for line in notices)
+
+            def measured_bottom():
+                y = bottom = base_y
+                previous = None
+                for key, line in free_lines:
+                    style = get_s(key)
+                    style.pop("pos_x")
+                    offset = style.pop("pos_y")
+                    if key != previous:
+                        y -= offset
+                    layer, _, margin, *_ = _text_layer(line, max_width=CANVAS_W-60,
+                                                       fallback_font_path=fallback_path, **style)
+                    visible = layer.getbbox()
+                    end = y - margin + (visible[3] if visible else layer.height)
+                    bottom = max(bottom, end)
+                    y = end + (4 if key == "free_notice" else 5)
+                    previous = key
+                return bottom
+
+            for _ in range(6):
+                bottom = measured_bottom()
+                if bottom <= CANVAS_H - 12 or free_font_scale <= .15:
+                    break
+                ratio = (CANVAS_H - 12 - base_y) / max(1, bottom - base_y)
+                free_font_scale = max(.15, free_font_scale * min(.95, ratio))
         free_bottom = base_y
         for prefix, text in (("free_viewing", "観覧無料"),
                              ("free_note", styles.get("event_free_text", ""))):
@@ -658,8 +725,7 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
             style = get_s("free_notice")
             notice_x = CANVAS_W // 2 + style.pop("pos_x")
             notice_y = base_y - style.pop("pos_y")
-            for line in notices:
-                text = line if line.startswith("※") else "※" + line
+            for text in notices:
                 bounds = {}
                 h = paint_text(canvas, text, notice_x, notice_y,
                     max_width=CANVAS_W - 60, anchor="ma", fallback_font_path=fallback_path,
@@ -699,7 +765,7 @@ def create_flyer_image_shadow(bg_source, logo_source, main_source, styles,
         if not re.fullmatch(r'line_media/[a-f0-9]{64}\.png', filename):
             continue
         from database import get_image_url
-        mark = load_image(get_image_url(filename))
+        mark = asset(get_image_url(filename))
         if mark is None:
             if failures is not None:failures.append(dict(kind='partner_logo', name=partner.get('name','')))
             continue

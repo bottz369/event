@@ -34,7 +34,11 @@ SCOPES = {'figure','section','article','li','td','dd','div','header','footer','a
 BLOCKS = SCOPES | HEADINGS | {'p','body','figcaption','dt','blockquote','tr','th','address','pre'}
 PAGE_WIDE = r'(?:本|当|この)ページ(?:の|内の|に掲載された)'
 GLOBAL_TERMS = (r'全(?:ての)?(?:素材|写真|画像)|(?:写真|画像|素材)(?:の)?(?:利用|使用)規約|'
-                + PAGE_WIDE)
+                r'(?:本|当|この)(?:ウェブ|web)?サイト(?:内)?(?:の|に|で)|'+PAGE_WIDE)
+PHOTO_REF = re.compile(r'(?:アー写|写真|画像)[:#_-]?([a-z]|[0-9]{1,3})(?![a-z0-9])')
+REFERS_TO_GRANT = re.compile(r'(?:上記|先|前述|上述)の?(?:使用|利用|掲載)?(?:許可|許諾)')
+CAPTION = re.compile(r'(?:(?:この|こちらの|掲載|上記の)?(?:'+PHOTO+r'|写真|画像)(?:は|:))?'
+                     + PHOTO_REF.pattern + r'(?:です)?')
 PHOTO_SECTION = (r'(?:現(?:在|行|体制|メンバー)|新体制|最新|公式|集合|グループ|アーティスト|所属|写真|画像|'
                  r'宣材|アー写|素材|プレス|配布|公開|ダウンロード|プロフィール|メディア|関係者|'
                  r'ご利用|利用|使用|規約|について|の|用|案内|press|kit|media|photo|profile|download|'
@@ -116,6 +120,7 @@ class EvidencePage(HTMLParser):
         self.primary = self._primary_names()
         self._profiles = [g for g in self.groups if key(g.get('name')) in self.primary]
         self._aliases = self._current_names()
+        self._inactive = self._inactive_act()
         self._ids = self._profile_urls('@id') or self._profile_urls('url')
         self._agencies = self._affiliations()
         self._kinds = self._categories() if self._aliases else set()
@@ -280,6 +285,19 @@ class EvidencePage(HTMLParser):
     def names_for(self, name):
         return set(self._aliases) if key(name) in self._aliases else set()
 
+    def _inactive_act(self):
+        """An act's own dissolution notice applies across sections, unlike an archived photo."""
+        if any(group.get('dissolutionDate') for group in self._profiles):
+            return True
+        for block in self.blocks:
+            if not re.search(r'解散|活動を?終了', block.text):
+                continue
+            for name in self._aliases | {'当グループ', '本グループ'}:
+                if re.search(r'(?:^|[。;「『【、]|をもって|日付で)'+re.escape(name)+r'[」』】]?'
+                             r'(?:(?:は|が|の|:|、)[^。;]{0,32})?(?:解散|活動を?終了)', block.text):
+                    return True
+        return False
+
     def _historical_alias(self, alias):
         escaped = re.escape(alias)
         for block in self.blocks:
@@ -303,7 +321,7 @@ class EvidencePage(HTMLParser):
         """An unexplained artist heading must not override an exact image label."""
         for heading in headings:
             title = key(self.raw(heading))
-            if not title or re.fullmatch(PHOTO_SECTION, title):
+            if title in {'', 'ニュース', 'news', 'お知らせ'} or re.fullmatch(PHOTO_SECTION, title):
                 continue
             if not any(re.fullmatch(re.escape(alias)+r'(?:'+OFFICIAL+'|'+PHOTO_SECTION+r')?', title)
                        for alias in self._aliases):
@@ -362,6 +380,8 @@ class EvidencePage(HTMLParser):
             return False
         if self.url == other.url:
             return True
+        if self._inactive or other._inactive:
+            return False
         if self._ids & other._ids:
             return True
         if self._profile_urls('url', 'sameAs') & other._profile_urls('url', 'sameAs'):
@@ -385,7 +405,7 @@ class EvidencePage(HTMLParser):
 
     def category_context(self, name, quote):
         needle = key(quote)
-        if self._conflict or not needle or not self.category_subject(name, needle):
+        if self._conflict or self._inactive or not needle or not self.category_subject(name, needle):
             return False
         blocks = [b for b in self.blocks if needle in b.text]
         for block in blocks:
@@ -424,98 +444,120 @@ class EvidencePage(HTMLParser):
         if self._conflict:
             return AMBIGUOUS_HOLD
         nodes = self.images.get(url, [])
-        if (not nodes or not image_query_allowed(url) or '?' in self.url
+        if (self._inactive or not nodes or not image_query_allowed(url) or '?' in self.url
                 or urlsplit(self.url).hostname != urlsplit(url).hostname
                 or any(not self.photo_label(name, n) for n in nodes)):
             return PHOTO_HOLD
         grant = key(quote)
         if not grant.strip('。;!?') or len(grant) > 250:
             return RIGHTS_HOLD
-        blocks = [b for b in self.blocks if grant in b.text]
         for image in nodes:
-            reason = self._context_reason(name, image)
+            reason = self._context_reason(name, image, grant)
             if reason:
                 return reason
-            if not any(self._permission_applies(name, image, block, grant) for block in blocks):
-                return RIGHTS_HOLD
         return ''
 
     def _card(self, node):
         return next((p for p in self.ancestors(node) if p.tag in SCOPES), self.root)
 
-    def _context_reason(self, name, image):
-        """Local descriptions determine the lineup. Terms can govern the whole page."""
-        parents = set(self.ancestors(image))
+    def _photo_statements(self, image, parents):
+        """Resolve scope before interpreting text. A footer logo cannot own site terms."""
         card = self._card(image)
-        if any(restricted(n.attrs[attr]) for n in parents
-               for attr in ('aria-label', 'title') if n.attrs.get(attr)):
-            return RIGHTS_HOLD
         for block in self.blocks:
-            # A restriction attached to another asset does not transfer. A separate
-            # terms section without an asset can still restrict all photographs.
-            owner = next((p for p in self.ancestors(block.node) if p in self._assets), None)
+            ancestors = tuple(self.ancestors(block.node))
+            owner = next((p for p in ancestors if p in self._assets), None)
             headings = ''.join(key(self.raw(h)) for h in block.headings)
-            if owner not in parents and not re.search(GLOBAL_TERMS, headings+block.text):
-                continue
-            local = card in self.ancestors(block.node)
-            if (owner in parents and block.headings == image.headings and
-                    (re.search(OLD, block.text) or local and re.search(RELATIVE, block.text))):
-                return PHOTO_HOLD
-            if local and block.node.tag == 'figcaption':
-                subject = re.match(r'(.{1,120}?の(?:'+PHOTO+r'|写真))(?:です)?(?:。|$)', block.text)
-                if subject and not self._material_matches(name, subject[1], image, block):
-                    return PHOTO_HOLD
+            footer = any(p.tag == 'footer' for p in ancestors)
+            # A description immediately outside a single figure can contradict
+            # the label, but cannot supply positive permission for that figure.
+            local = owner in parents and (
+                card in ancestors or (block.headings == image.headings and len(self._assets[owner]) == 1))
             for clause in _clauses(block.text):
-                if not clause or _other_only(clause):
+                context = headings + clause
+                if owner not in parents and not (re.search(GLOBAL_TERMS, context)
+                        or footer and (_mentions_photos(context) or REFERS_TO_GRANT.search(clause))):
+                    continue
+                if (_other_only(clause) and not _exclusive_material(clause)
+                        and not REFERS_TO_GRANT.search(clause)):
                     continue
                 if _other_only(headings) and not _mentions_photos(clause):
                     continue
-                if (not local and re.search(r'チケット|入場|物販|公演の予約', headings+clause)
-                        and not _mentions_photos(headings+clause)):
+                if _unrelated_notice(clause):
                     continue
-                if restricted(clause):
-                    return RIGHTS_HOLD
-        return ''
+                yield block, clause, local, headings
 
-    def _permission_applies(self, name, image, block, grant):
-        # The quote locates a sentence. Parse the entire visible sentence, including
-        # anything before or after a model-selected substring and across inline tags.
-        for sentence in _clauses(block.text):
-            if not sentence or not (grant.strip('。;!?') in sentence or sentence in grant):
-                continue
-            match = PERMISSION.fullmatch(sentence.replace('、', ''))
-            if not match:
-                continue
-            subject, target = match.groups()
-            if subject and target:
-                continue
-            material = subject or target or ''
-            page_wide = bool(re.fullmatch(PAGE_WIDE+PHOTO, material))
-            if material and not page_wide:
-                if not self._material_matches(name, material, image, block):
-                    continue
-            if self._old_context(block.node, block.headings):
-                continue
-            source, destination = self._card(block.node), self._card(image)
-            # A text-only wrapper inside the image's card is still a local caption.
-            while (source.tag == 'div' and source not in self._assets
-                   and key(self.raw(source)) == block.text):
-                source = self._card(source.parent)
-            if source is not destination:
-                if not page_wide or (source in self._assets and source not in self.ancestors(image)):
-                    continue
-            if not page_wide:
-                if image.headings != block.headings:
-                    continue
-                # A named grant still cannot disambiguate two photos of one act.
-                if len(self._assets[destination]) != 1:
-                    continue
-            if not self._photo_headings_match(block.headings):
-                continue
-            return True
-        return False
+    def _context_reason(self, name, image, grant):
+        """Collect the grant, photo identifiers and vetoes independently of document order."""
+        parents = set(self.ancestors(image))
+        if any(restricted(n.attrs[attr]) for n in parents
+               for attr in ('aria-label', 'title') if n.attrs.get(attr)):
+            return RIGHTS_HOLD
+        granted = False
+        labels, references = set(), set()
+        for block, clause, local, headings in self._photo_statements(image, parents):
+            describes_photo = (block.headings == image.headings
+                               or (block.node.tag not in HEADINGS and _mentions_photos(clause)))
+            if (describes_photo and re.search(OLD, clause)) or (local and re.search(RELATIVE, clause)):
+                return PHOTO_HOLD
+            if restricted(clause, headings):
+                return RIGHTS_HOLD
+            if local:
+                references.update(PHOTO_REF.findall(clause))
+                label = CAPTION.fullmatch(clause)
+                if label:
+                    labels.add(label[1])
+                elif self._conflicting_caption(name, image, block, clause):
+                    return PHOTO_HOLD
+            # The quote can locate a grant, but cannot narrow its subject or
+            # suppress conflicting terms declared before/after it or elsewhere.
+            if (clause in grant and grant in block.text
+                    and self._permission_applies(name, image, block, clause)):
+                granted = True
+        if references and (len(labels) != 1 or references != labels):
+            return PHOTO_HOLD
+        return '' if granted else RIGHTS_HOLD
+
+    def _conflicting_caption(self, name, image, block, clause):
+        # Reverse captions ("写真は○○です") must identify this exact act too.
+        subject = re.fullmatch(r'(?:この|こちらの|掲載|上記の)?(?:'+PHOTO+r'|写真|画像)'
+                               r'(?:は|:)(.{1,120}?)(?:のもの)?(?:です)?', clause)
+        if subject:
+            if PERMISSION.fullmatch(clause.replace('、', '')) or WAIVER.fullmatch(clause):
+                return False
+            label = subject[1].strip('「」『』')
+            return (label not in self.names_for(name)
+                    and not self._material_matches(name, label, image, block))
+        subject = re.fullmatch(r'(.{1,120}?の(?:'+PHOTO+r'|写真|画像))(?:です)?', clause)
+        return bool(subject and not self._material_matches(name, subject[1], image, block))
+
+    def _permission_applies(self, name, image, block, sentence):
+        match = PERMISSION.fullmatch(sentence.replace('、', ''))
+        if not match:
+            return False
+        subject, target = match.groups()
+        if subject and target:
+            return False
+        material = subject or target or ''
+        page_wide = bool(re.fullmatch(PAGE_WIDE+PHOTO, material))
+        if material and not page_wide and not self._material_matches(name, material, image, block):
+            return False
+        if self._old_context(block.node, block.headings) or not self._photo_headings_match(block.headings):
+            return False
+        source, destination = self._card(block.node), self._card(image)
+        # A text-only wrapper inside the image's card is still a local caption.
+        while (source.tag == 'div' and source not in self._assets
+               and key(self.raw(source)) == block.text):
+            source = self._card(source.parent)
+        if page_wide:
+            return source not in self._assets or source in self.ancestors(image)
+        # A named grant still cannot disambiguate two photos of one act.
+        return (source is destination and image.headings == block.headings
+                and len(self._assets[destination]) == 1)
 
     def _material_matches(self, name, material, image, block):
+        if PHOTO_REF.fullmatch(material):
+            # _context_reason also requires an independent, matching caption.
+            return True
         match = re.fullmatch(r'(.*?)('+PHOTO+r'|写真)', material)
         if not match:
             return False
@@ -542,9 +584,21 @@ def _other_only(text):
     return bool(re.search(OTHER, text)) and not _mentions_photos(text)
 
 
+def _exclusive_material(text):
+    return bool(re.search(OTHER+r'(?:(?:だけ|のみ)(?:が|を|です|許可|対象|使用|利用|掲載|可|$)|に限)', text))
+
+
+def _unrelated_notice(text):
+    """Ignore event access rules only when the statement has no media/rights subject."""
+    if _mentions_photos(text) or re.search(
+            r'許可|許諾|利用|使用|掲載|転載|加工|トリミング|撮影者|クレジット|媒体', text):
+        return False
+    return bool(re.search(r'チケット|入場|物販|公演の予約|会員証|会員限定(?:イベント|ライブ|公演|先行|受付)', text))
+
+
 def _clauses(text):
-    """Split at a comma only for an explicit change of material, never a name."""
-    for sentence in re.split(r'[。;!?]', text):
+    """Keep symbols within names and preserve questions as non-affirmative."""
+    for sentence in re.split(r'[。;]|(?<=です)!(?!の)|(?<=ます)!(?!の)|!$', text):
         before, comma, after = sentence.partition('、')
         if comma and ((_other_only(before) and restricted(before) and _mentions_photos(after))
                       or (_mentions_photos(before) and re.match(OTHER, after) and _other_only(after))):
@@ -554,22 +608,49 @@ def _clauses(text):
             yield sentence
 
 
-def restricted(clause):
+# Exempt only a complete waiver. "不要ではありません" and a subsequent obligation
+# cannot be made optional by deleting a matching prefix.
+WAIVER = re.compile(
+    r'(?:ただし、?)?'
+    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には|に際して)?)?'
+    r'(?:(?:クレジット|撮影者(?:名|の氏名)?)(?:の)?(?:表記|記載|表示|明記)?|'
+    r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾|一報))'
+    r'(?:(?:は|が)?(?:不要|任意)(?:です)?|(?:の)?(?:は|が)?必要(?:は|が)?(?:ありません|ございません))')
+REVOCATION = re.compile(r'撤回|失効|満了|取り?消|取り?下げ|無効|(?:停止|休止|中止)中')
+CREDIT = re.compile(
+    r'(?:クレジット|撮影者|カメラマン|著作権者|出典|提供元|photoby).{0,48}'
+    r'(?:必須|必ず|必要|義務|記載|明記|付記|表記|併記|掲載|表示|入れ|添え|お願い)|'
+    r'必ず.{0,18}(?:クレジット|撮影者|photoby)')
+APPROVAL = re.compile(
+    r'要(?:許諾|申請|連絡|相談|承認|許可)|'
+    r'(?:事前|掲載前|使用前|利用前).{0,24}(?:相談|承諾|承認|連絡|申請|許可|許諾|一報|お知らせ)|'
+    r'(?:相談|承諾|承認|連絡|申請|許可|許諾|一報|問(?:い)?合(?:わ)?せ).{0,24}'
+    r'(?:必要|ください|下さい|必須|お願い|得た|得て|受けた|後|不要では)')
+LIMIT = re.compile(
+    r'禁止|禁じ|無断|不可|対象外|適用されません|含まれません|非営利|限定|限り|のみ|専用|'
+    r'(?:写真|アー写|画像)(?:以外|(?:は|を)?除(?:く|き|外|い))|'
+    r'(?:使用|利用|有効|掲載|配布)(?:期限|期間)|'
+    r'(?:\d{4}[年/-].{1,14}|\d{1,2}月\d{1,2}日)まで|'
+    r'(?:まで|終了後).{0,12}(?:使用|利用|掲載|削除)|'
+    r'(?:別途|以下|下記|別紙).{0,18}(?:条件|規約|制限)|'
+    r'(?:使用|利用|掲載|配布|転載).{0,24}(?:従って|準じて|ご確認|条件付|適用され)|'
+    r'可能では|可能とは限ら|可能(?:です)?\?|可能ですか|利用可能か|使用可能か')
+REFUSAL = re.compile(
+    r'(?:加工|編集|改変|切り抜き|トリミング|転載|使用|利用|掲載|配布|写真|画像|アー写|媒体|sns|許可|許諾).{0,32}'
+    r'(?:ng|お控え|ご遠慮|しないで|しないこと|せず|停止|中止|休止|終了|できません|できない|'
+    r'いただけません|(?:認め|許可し)(?:ておりません|ていません|ません|ない)|'
+    r'お断り|お断わり|拒否|致しかね|いたしかね)')
+
+
+def restricted(clause, headings=''):
     value = key(clause)
-    optional = r'(?:は|が)?(?:不要|任意|必要ありません|必要ございません)'
-    value = re.sub(r'(?:クレジット|撮影者名)(?:の)?(?:表記|記載|表示|明記)?'+optional, '', value)
-    value = re.sub(r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾)'+optional, '', value)
-    return bool(re.search(
-        r'禁止|無断|要(?:許諾|申請|連絡|相談|承認|許可)|不可|対象外|適用されません|写真以外|写真を除く|画像を除く|'
-        r'非営利|限定|限り|のみ|専用|'
-        r'事前.{0,18}(?:相談|承諾|承認|連絡|申請|許可|許諾)|'
-        r'(?:相談|承諾|承認|連絡|申請|許可|許諾|問(?:い)?合(?:わ)?せ).{0,24}(?:必要|ください|下さい|必須|お願い|得た|得て|受けた|後)|'
-        r'(?:クレジット|撮影者|カメラマン|著作権者|出典|提供元).{0,24}(?:必須|必要|義務|記載|明記|付記|表記|併記|掲載|表示|入れて)|'
-        r'必ず.{0,18}(?:クレジット|撮影者)|使用期限|利用期限|有効期限|掲載期限|'
-        r'(?:使用|利用|掲載|配布)期間|'
-        r'(?:停止|休止|中止)中|'
-        r'(?:加工|編集|改変|切り抜き|トリミング|転載|使用|利用|掲載|配布|写真|画像).{0,24}'
-        r'(?:ng|お控え|ご遠慮|しないで|しないこと|せず|停止|中止|休止|終了|取り消|撤回|できません|いただけません)|'
-        r'(?:\d{4}[年/-].{1,14}|\d{1,2}月\d{1,2}日)まで|'
-        r'(?:まで|終了後).{0,12}(?:使用|利用|掲載|削除)|'
-        r'可能では|可能とは限ら|利用可能か|使用可能か', value))
+    if WAIVER.fullmatch(value):
+        return False
+    # An unresolved proviso on applicable material is not unconditional permission.
+    if value.startswith(('ただし', '但し', '条件付き', '条件付で')):
+        return True
+    if _exclusive_material(value) or REVOCATION.search(value) or LIMIT.search(value):
+        return True
+    # A topic can be stated in a heading with only the obligation in the body.
+    context = headings + value
+    return any(rule.search(context) for rule in (CREDIT, APPROVAL, REFUSAL))

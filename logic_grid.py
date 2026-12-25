@@ -10,6 +10,7 @@ from io import BytesIO
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 import logging
 from database import get_image_url
+from services import project_media
 
 # ★追加: パス解決のために constants からディレクトリ情報をインポート
 try:
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # §5: 素材取得失敗の可観測化。ログは failures の有無に関わらず常に出す。
 # failures は任意 out-param(既定 None)で、None のときは従来と完全に同一挙動。
-# 構造化エントリの収集はメインスレッドで url_jobs と image_cache を突合して行う
+# 構造化エントリの収集はメインスレッドで project_media.photo_result が行う
 # (contextvars は ThreadPoolExecutor の worker へ伝播しないので使わない)。
 
 # ================= 設定エリア =================
@@ -213,10 +214,11 @@ def _measure(draw, lines, font, line_gap):
     return max(widths), line_h * len(lines)
 
 
-def create_unregistered_photo_placeholder(width, height, font_path=None):
+def create_unregistered_photo_placeholder(width, height, font_path=None, *, automatic_hold=False):
     """アー写が無い枠を黒背景 + 案内文で描く。
 
-    中央に「アー写未登録」と、その下に登録手順の案内を出す。案内はセル幅に
+    自動写真の取得・検証失敗時は既存写真の再登録を促さず確認中と表示。
+    通常は「アー写未登録」と、その下に登録手順の案内を出す。案内はセル幅に
     合わせて折り返し、それでも収まらなければ文字サイズを下げる。最後まで
     収まらない極端に小さいセルでは、タイトルだけでも読めるようにする。
 
@@ -234,7 +236,8 @@ def create_unregistered_photo_placeholder(width, height, font_path=None):
     inner_w = width * 0.86
     inner_h = height * 0.86
     line_gap = max(int(height * 0.012), 1)
-    block_gap = max(int(height * 0.05), 2)
+    block_gap = 0 if automatic_hold else max(int(height * 0.05), 2)
+    title = "アー写確認中" if automatic_hold else UNREGISTERED_PHOTO_TITLE
 
     title_size = max(height * _PLACEHOLDER_TITLE_RATIO, _PLACEHOLDER_MIN_FONT)
     guide_size = max(height * _PLACEHOLDER_GUIDE_RATIO, _PLACEHOLDER_MIN_FONT)
@@ -248,8 +251,8 @@ def create_unregistered_photo_placeholder(width, height, font_path=None):
         guide_font = _load_font(font_path, guide_size)
         if title_font is None or guide_font is None:
             return img  # フォントが全く使えない環境。黒枠だけ返す(落とさない)
-        title_lines = _wrap_to_width(draw, UNREGISTERED_PHOTO_TITLE, title_font, inner_w)
-        guide_lines = _wrap_to_width(draw, UNREGISTERED_PHOTO_GUIDE, guide_font, inner_w)
+        title_lines = _wrap_to_width(draw, title, title_font, inner_w)
+        guide_lines = [] if automatic_hold else _wrap_to_width(draw, UNREGISTERED_PHOTO_GUIDE, guide_font, inner_w)
         _, th = _measure(draw, title_lines, title_font, line_gap)
         _, gh = _measure(draw, guide_lines, guide_font, line_gap)
         total_h = th + block_gap + gh
@@ -286,7 +289,11 @@ def load_image_from_url(url):
     try:
         response = requests.get(url, timeout=10)
         response.raise_for_status()
-        return Image.open(BytesIO(response.content)).convert("RGBA")
+        data = project_media.checked_photo_bytes(response.content, url=url)
+        return Image.open(BytesIO(data)).convert("RGBA")
+    except project_media.StorageHashMismatch:
+        logger.warning("Automatic artist photo held: storage_hash_mismatch")
+        return None
     except Exception as e:
         logger.warning(
             "artist photo load failed: url=%r reason=%s: %s", url, type(e).__name__, e
@@ -318,7 +325,7 @@ def _downscale_max_edge(img, max_edge=GRID_MAX_LOAD_EDGE):
     return img
 
 
-def _load_and_downscale(url):
+def _load_and_downscale(url, filename=None):
     """URL 取得 → JPEG draft デコード → downscale。worker スレッド内で縮小する。
 
     OOM 対策: Image.draft("RGB", (1200,1200)) を load 前に呼び、巨大 JPEG を
@@ -332,13 +339,16 @@ def _load_and_downscale(url):
     try:
         response = requests.get(url, timeout=10)
         response.raise_for_status()
-        im = Image.open(BytesIO(response.content))
+        data = project_media.checked_photo_bytes(response.content, filename, url=url)
+        im = Image.open(BytesIO(data))
         try:
             im.draft("RGB", (GRID_MAX_LOAD_EDGE, GRID_MAX_LOAD_EDGE))
         except Exception:
             pass  # draft 非対応(PNG 等)/失敗時はフル復号にフォールバック
         im = im.convert("RGBA")
         return _downscale_max_edge(im)
+    except project_media.StorageHashMismatch:
+        raise
     except Exception as e:
         logger.warning(
             "artist photo load failed: url=%r reason=%s: %s", url, type(e).__name__, e
@@ -361,8 +371,6 @@ def _fetch_grid_images_parallel(target_artists, failures=None):
     - image_filename が無い / URL が None の artist は dict に含めない
       → 呼び出し側で None が返り、create_unregistered_photo_placeholder にフォールバック
     """
-    from services.project_media import photo_url
-
     # dedupe (artist.id がキー)
     by_id = {}
     for a in target_artists:
@@ -371,12 +379,12 @@ def _fetch_grid_images_parallel(target_artists, failures=None):
         by_id[a.id] = a
 
     # 取得対象を url_jobs にまとめる (URL 生成は直列・軽い)
-    url_jobs = []  # list of (artist_id, url)
+    url_jobs = []
     for a in by_id.values():
-        url = photo_url(a, get_image_url, failures)
+        url = project_media.photo_url(a, get_image_url, failures)
         if not url:
             continue
-        url_jobs.append((a.id, url))
+        url_jobs.append((a, url))
 
     image_cache = {}
     if url_jobs:
@@ -384,31 +392,11 @@ def _fetch_grid_images_parallel(target_artists, failures=None):
             # OOM 対策: worker 内で取得直後に最長辺 1200px へ縮小(_load_and_downscale)。
             # 完了済み future にフル解像度が滞留せず、合成前に保持するのも縮小済み画像のみ。
             # 縮小のみ・アスペクト比維持なので手動クロップ座標の補正は不要。
-            future_to_id = {executor.submit(_load_and_downscale, url): aid for (aid, url) in url_jobs}
-            for fut in future_to_id:
-                aid = future_to_id[fut]
-                try:
-                    image_cache[aid] = fut.result()
-                except Exception as e:
-                    logger.warning(
-                        "artist photo worker failed: id=%r reason=%s: %s",
-                        aid, type(e).__name__, e,
-                    )
-                    image_cache[aid] = None
-
-    # §5: 失敗の構造化収集は【メインスレッド】で、全 future 解決後に行う。
-    # 「取得を試みた(url_jobs にある)のに結果が None」= 失敗。
-    # image_filename が無い / URL 化できないアーティストは url_jobs に入らないので数えない。
-    if failures is not None:
-        for aid, url in url_jobs:
-            if image_cache.get(aid) is None:
-                artist = by_id.get(aid)
-                failures.append({
-                    "kind": "artist_photo",
-                    "name": getattr(artist, "name", None),
-                    "url": url,
-                    "reason": "fetch_failed",
-                })
+            jobs = {executor.submit(_load_and_downscale, url, a.image_filename): (a, url)
+                    for a, url in url_jobs}
+            for future, (artist, url) in jobs.items():
+                image_cache[artist.id] = project_media.photo_result(
+                    future, artist.name, artist.image_filename, url, failures)
 
     return image_cache
 
@@ -447,6 +435,14 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
     offsets = normalize_offsets(photo_offsets)
     from services.project_media import resolve_grid
     target_artists = resolve_grid(artists)
+    # Direct callers may reuse a temporary ID across separate project photos.
+    # Never paste bytes verified for one key into a different photo's slot.
+    if (any((a.image_filename or '').startswith('artist_research/') for a in target_artists)
+            and len({(a.id, a.image_filename) for a in target_artists}) > len({a.id for a in target_artists})):
+        from dataclasses import replace
+        slots = {}
+        target_artists = [replace(a, id=slots.setdefault((a.id, a.image_filename), len(slots)))
+                          for a in target_artists]
     total_images = len(target_artists)
     if total_images == 0: return None
 
@@ -583,6 +579,7 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
                     cropped = create_unregistered_photo_placeholder(
                         TILE_WIDTH, TILE_HEIGHT,
                         font_path=valid_font_path if font_exists else None,
+                        automatic_hold=(target_artist.image_filename or '').startswith('artist_research/'),
                     )
                 
                 resized_final = cropped.resize((w, h), Image.LANCZOS)

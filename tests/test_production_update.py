@@ -64,17 +64,20 @@ def test_existing_update_is_one_transaction_with_prepared_image_pair(monkeypatch
     project=SimpleNamespace(flyer_json='{}')
     db=Mock();db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value=project
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
-    monkeypatch.setattr(project_previews,'prepare',lambda images:{'pair':'prepared'})
+    from checks.image_fixture import sample_png
+    pair = dict(grid=sample_png(), tt=sample_png())
+    prepared = project_previews.snapshot(pair, draft.settings)
+    monkeypatch.setattr(project_previews,'prepare',lambda images:prepared)
     monkeypatch.setattr(update,'fingerprint',lambda *_:'baseline')
     monkeypatch.setattr(timetable_repo,'load_rows',Mock(return_value=[]))
     apply=Mock();save=Mock(return_value=True)
     monkeypatch.setattr(project_repo,'apply_draft',apply)
     monkeypatch.setattr(timetable_repo,'save_rows',save)
-    assert update.persist_update(draft,rows,{'grid':b'a','tt':b'b'},'baseline')==49
+    assert update.persist_update(draft,rows,pair,'baseline')==49
     apply.assert_called_once_with(project,draft,rows=rows)
     save.assert_called_once_with(db,49,rows,commit=False)
     db.commit.assert_called_once();db.rollback.assert_not_called()
-    assert json.loads(project.flyer_json)['_project_preview']=={'pair':'prepared'}
+    assert json.loads(project.flyer_json)['_project_preview']==prepared
 
 
 @pytest.mark.parametrize('failure',['conflict','rows','commit'])
@@ -86,14 +89,17 @@ def test_failed_update_never_leaves_a_partial_commit(monkeypatch,failure):
     project=SimpleNamespace(flyer_json='{}')
     db=Mock();db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value=project
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
-    monkeypatch.setattr(project_previews,'prepare',lambda images:{})
+    from checks.image_fixture import sample_png
+    pair = dict(grid=sample_png(), tt=sample_png())
+    monkeypatch.setattr(project_previews,'prepare', project_previews.snapshot)
     monkeypatch.setattr(update,'fingerprint',lambda *_:'changed' if failure=='conflict' else 'baseline')
     monkeypatch.setattr(timetable_repo,'load_rows',Mock(return_value=[]))
     apply=Mock();save=Mock(return_value=True)
     if failure=='rows':save.side_effect=ValueError('row failure')
     if failure=='commit':db.commit.side_effect=RuntimeError('unknown outcome')
     monkeypatch.setattr(project_repo,'apply_draft',apply);monkeypatch.setattr(timetable_repo,'save_rows',save)
-    with pytest.raises(Exception):update.persist_update(draft,rows,{'grid':b'a','tt':b'b'},'baseline')
+    with pytest.raises(Exception):update.persist_update(draft,rows,pair,'baseline')
+    if failure=='commit':db.commit.assert_called_once()
     db.rollback.assert_called_once()
     if failure=='conflict':apply.assert_not_called();save.assert_not_called()
     if failure!='commit':db.commit.assert_not_called()

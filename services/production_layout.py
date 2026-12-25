@@ -16,9 +16,13 @@ def overlap(a,b,gap=0):
     return a['left']<b['right']+gap and b['left']<a['right']+gap and a['top']<b['bottom']+gap and b['top']<a['bottom']+gap
 
 
-def issues(meta):
+def issues(meta, minimum_height=0):
     boxes=meta.get('bounds',{})
     errors=[]
+    if boxes.get('main'):
+        main = boxes['main'][0]
+        if main['bottom'] - main['top'] < minimum_height:
+            errors.append('出演欄の文字が小さすぎます')
     flat=[(key,b) for key,values in boxes.items() for b in values]
     for key,b in flat:
         if b.get('font_size',12)<12:errors.append(key+'：文字が小さすぎます')
@@ -29,13 +33,96 @@ def issues(meta):
     return list(dict.fromkeys(errors))
 
 
-def fit(args,zone=None,row_count=0,columns=2,grid_rows=0):
+class LayoutError(ValueError):
+    """No member of a rejected set can be published as complete."""
+
+
+def require_valid(meta, minimum_height=0):
+    """Check the actual last composition, including both rows of the time block."""
+    bounds = meta.get('bounds', {})
+    if not bounds.get('main'):
+        raise LayoutError('配置の検査情報を取得できませんでした。')
+    errors = issues(meta, minimum_height)
+    if errors:
+        raise LayoutError('配置の検査を通過しませんでした：' + '、'.join(errors[:4]))
+
+
+def grid_height(artists, counts):
+    """Mirror grid row capacity (including overflow rows of five)."""
+    rows = 0
+    for capacity in counts or ():
+        if artists <= 0:
+            break
+        rows += 1
+        artists -= max(1, capacity)
+    return (rows + math.ceil(max(0, artists) / 5)) * 65
+
+
+def timetable_height(rows, columns):
+    return math.ceil(rows / (2 if rows >= 24 else columns)) * 24
+
+
+def automatic_frame(styles):
+    """Only an untouched content frame is eligible for automatic placement."""
+    return (styles.get('content_scale_w', 95) == 95
+            and styles.get('content_scale_h', 100) in (95, 100)
+            and not styles.get('content_pos_y'))
+
+
+def finish(args, render):
+    """Preserve valid editor pixels. Fit a default frame around fixed artwork."""
+    source = args['main_source']
+    minimum = source.info.get('flyer_min_height', 0)
+    failures = args.get('failures')
+    args = {**args, 'failures': []}
+    image, meta = render(**args)
+    styles = args['styles']
+    if issues(meta, minimum) and automatic_frame(styles):
+        bounds = meta['bounds']
+        fixed = {k: v for k, v in bounds.items() if k != 'main'}
+        if not issues(dict(bounds=fixed)):
+            # Keep the existing text/brand anchors. The stock editor puts all
+            # text below the artwork, while saved designs may have a header.
+            spans = sorted((b['top'], b['bottom']) for group in fixed.values() for b in group)
+            top = 24
+            gaps = []
+            for start, end in spans:
+                gaps.append((start - 20 - top, top))
+                top = max(top, end + 20)
+            gaps.append((1350 - 24 - top, top))
+            available, top = max(gaps)
+            pct = min(95, math.floor(100 * available * source.width / (1080 * source.height)))
+            if pct >= 10 and available >= minimum:
+                fitted = dict(styles, content_scale_w=pct, content_scale_h=pct,
+                              content_pos_y=675 - (top + available // 2))
+                args['failures'].clear()
+                image, meta = render(**{**args, 'styles': fitted})
+        elif not any(styles.get(key + '_pos_y') or styles.get(key + '_pos_x')
+                     for key in HEADERS[1:] + FOOTERS + ('footer',)):
+            # Stock prices/notes can already extend past the bottom before
+            # inserting the performer image. Rebuild the flow on a local copy.
+            logo = union(fixed.get('logo'))
+            first_line = max(40, logo['bottom'] + 20) if logo else 40
+            seed = dict(styles, footer_pos_y=900 - first_line)
+            args['failures'].clear()
+            image, meta, _, _ = fit({**args, 'styles': seed}, bottom_align=True, minimum_height=minimum)
+    if failures is not None:
+        failures.extend(args['failures'])
+    require_valid(meta, minimum)
+    return image, meta
+
+
+def fit(args,zone=None,row_count=0,columns=2,grid_rows=0, *, bottom_align=False, minimum_height=0):
     """Keep fonts/colors, fit header/footer first, then aspect-fit the changing content."""
     from utils.flyer_generator import create_flyer_image_shadow
     styles=deepcopy(args['styles']);original=deepcopy(styles);args={**args,'styles':styles}
-    def render():return create_flyer_image_shadow(**args)
+    def render(final=False):
+        # The content frame is independent of the text. Avoid re-sampling a
+        # multi-megapixel grid on every intermediate measurement.
+        opts = args if final else {**args, 'main_source': None, 'failures': None}
+        return create_flyer_image_shadow(**opts, check_layout=False)
     image,meta=render()
-    if not meta.get('bounds'):raise ValueError('配置の検査情報を取得できませんでした。')
+    if not meta.get('bounds'):raise LayoutError('配置の検査情報を取得できませんでした。')
     def group(key):return union(meta['bounds'].get(key,[]))
     def move(key,y):
         nonlocal image,meta
@@ -105,7 +192,7 @@ def fit(args,zone=None,row_count=0,columns=2,grid_rows=0):
         if not any(shrink(k) for k in FOOTERS if group(k)):break
         image,meta=render()
     total=sum((group(k)['bottom']-group(k)['top']+10) for k in FOOTERS if group(k))
-    y=min(original_top,bottom_limit-total)
+    y=bottom_limit-total if bottom_align else min(original_top,bottom_limit-total)
     for key in FOOTERS:
         if group(key):move(key,y);y=group(key)['bottom']+10
     # Long footer lines must stay inside the image, including explicit x offsets.
@@ -128,9 +215,9 @@ def fit(args,zone=None,row_count=0,columns=2,grid_rows=0):
     zone=zone or {}
     top=max(header_bottom+20,min(zone.get('top',header_bottom+20),footer_top-260))
     available=footer_top-20-top
-    if available<160:raise ValueError('見出しと料金情報が1枚の表示領域を超えています。完成扱いにせず停止しました。')
+    if available<160:raise LayoutError('見出しと料金情報が1枚の表示領域を超えています。完成扱いにせず停止しました。')
     source=args['main_source']
-    required=max(math.ceil(row_count/columns)*24 if row_count else 0,grid_rows*65)
+    required=max(minimum_height, math.ceil(row_count/columns)*24 if row_count else 0,grid_rows*65)
     if available<required:
         # Borrow unused footer space before sacrificing text legibility.
         last=max((b['bottom'] for k in FOOTERS for b in meta['bounds'].get(k,[])),default=bottom_limit)
@@ -144,14 +231,14 @@ def fit(args,zone=None,row_count=0,columns=2,grid_rows=0):
     pct=min(width/1080*100,available*source.width/(1080*source.height)*100)
     # Saved sliders use whole percentages and must reproduce the same geometry.
     pct=min(150,math.floor(pct))
-    if pct<10:raise ValueError('1枚では文字の読みやすさを保てません。制作対象の分割が必要です。')
+    if pct<10:raise LayoutError('1枚では文字の読みやすさを保てません。制作対象の分割が必要です。')
     height=source.height*1080/source.width*pct/100
     if row_count and height/max(1,math.ceil(row_count/columns))<24:
-        raise ValueError('出演行が多く、1枚では時刻を読める大きさを保てません。完成扱いにせず停止しました。')
-    if grid_rows and height/grid_rows<65:raise ValueError('アー写の名前が小さくなりすぎるため完成扱いにせず停止しました。')
+        raise LayoutError('出演行が多く、1枚では時刻を読める大きさを保てません。完成扱いにせず停止しました。')
+    if grid_rows and height/grid_rows<65:raise LayoutError('アー写の名前が小さくなりすぎるため完成扱いにせず停止しました。')
     styles.update(content_scale_w=pct,content_scale_h=pct,content_pos_y=round(675-(top+height/2)))
-    image,meta=render()
-    errors=issues(meta)
-    if errors:raise ValueError('配置の自動検査を通過しませんでした：'+'、'.join(errors[:4]))
+    image,meta=render(final=True)
+    errors=issues(meta, required)
+    if errors:raise LayoutError('配置の自動検査を通過しませんでした：'+'、'.join(errors[:4]))
     changes={k:v for k,v in styles.items() if original.get(k)!=v and not k.startswith('event_')}
     return image,meta,styles,dict(ok=True,changes=changes,checks=['画像外へのはみ出しなし','文字・画像の重なりなし','収まりを実測して確認'])

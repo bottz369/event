@@ -58,7 +58,8 @@ def legacy():
                          originals={'grid': 'project_outputs/' + 'b' * 64 + '/grid.png'})}
 
 
-@pytest.mark.parametrize('context', [None, 'broken', 'null', {'artist_photos': []}, {auto.META: {}},
+@pytest.mark.parametrize('context', [None, 'broken', 'null', {}, {'artist_photos': {}},
+                                     {'artist_photos': []}, {auto.META: {}},
                                      {'artist_photos': {NAME: 'artist_research/old.jpg'}},
                                      {auto.META: {NAME: {'validator': 1}}}])
 def test_unconfirmed_legacy_has_no_thumbnail_or_link(storage, context):
@@ -68,7 +69,8 @@ def test_unconfirmed_legacy_has_no_thumbnail_or_link(storage, context):
     assert old == legacy()
 
 
-@pytest.mark.parametrize('context', [{}, {'artist_photos': {NAME: 'line_media/manual.png'}}])
+@pytest.mark.parametrize('context', [{'artist_photos': {NAME: 'manual.jpg'}},
+                                     {'artist_photos': {NAME: 'line_media/manual.png'}}])
 def test_legacy_manual_history_is_visible_with_saved_context(storage, context):
     original = json.dumps(legacy())
     card = pp.preview_card(original, 1, json.dumps(context))

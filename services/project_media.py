@@ -3,11 +3,12 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import wraps
 import hashlib
 import logging
 import re
+from urllib.parse import unquote, urlsplit
 
 from models.artist import ArtistView
 
@@ -23,9 +24,32 @@ class _Render:
     photos: dict
     held: frozenset
     catalogue: dict | None
+    storage_holds: set = field(default_factory=set)
+    verified_keys: set = field(default_factory=set)
 
 
 _CURRENT = ContextVar('project_media', default=None)
+
+
+class StorageHashMismatch(ValueError):
+    """The response did not contain the immutable JPEG referenced by the project."""
+
+
+def automatic_photo_path(data):
+    return _AUTO + hashlib.sha256(data).hexdigest() + '.jpg'
+
+
+def checked_photo_bytes(data, filename=None, *, url=None):
+    """Hash the very bytes passed to Pillow, before decode, crop or face caching."""
+    # The renderers supply the approved key independently of the download URL.
+    # Older thumbnail and crop callers only pass a public storage URL.
+    if filename is None and url:
+        path = '/' + unquote(urlsplit(url).path)
+        if '/' + _AUTO in path:
+            filename = _AUTO + path.rsplit('/' + _AUTO, 1)[1]
+    if filename and filename.startswith(_AUTO) and filename != automatic_photo_path(data):
+        raise StorageHashMismatch('自動アー写の保管内容が一致しません。再取得してください。')
+    return data
 
 
 def _valid_path(path):
@@ -39,7 +63,7 @@ def unique_artists(artists):
     return {a.name: a for a in artists if counts[a.name] == 1 and not a.is_deleted}
 
 
-def _automatic_catalogue(automatic, records, held):
+def _automatic_catalogue(automatic, records, held, db=None):
     """Check for catalogue conflicts *before* fetching automatic material.
 
     A new act may have no registration yet. A previous registration may have
@@ -49,7 +73,13 @@ def _automatic_catalogue(automatic, records, held):
     from services import artist_service
     from services.production_normalization import key
 
-    catalogue = artist_service.list_artists(include_deleted=True)
+    if db is None:
+        catalogue = artist_service.list_artists(include_deleted=True)
+    else:
+        # A second session can roll back the writer on a shared SQLite
+        # connection, or exhaust the pool with concurrent publication jobs.
+        from repositories import artist_repo
+        catalogue = artist_repo.list_artists(db, include_deleted=True)
     groups = defaultdict(list)
     for artist in catalogue:
         groups[key(artist.name)].append(artist)
@@ -66,7 +96,7 @@ def _automatic_catalogue(automatic, records, held):
     return unique_artists(catalogue)
 
 
-def _prepare(photos, records):
+def _prepare(photos, records, *, db=None):
     from services import artist_automation, artist_web
 
     held = set()
@@ -95,17 +125,20 @@ def _prepare(photos, records):
 
     catalogue = None
     if automatic:
-        catalogue = _automatic_catalogue(automatic, records, held)
+        catalogue = _automatic_catalogue(automatic, records, held, db)
         automatic = {n: p for n, p in automatic.items() if n not in held}
     checked = artist_automation.checked_photos(automatic, records) if automatic else {}
     held.update(automatic.keys() - checked.keys())
     return _Render(photos, records, {**manual, **checked}, frozenset(held), catalogue)
 
 
-def photos_current(photos, records):
+def photos_current(photos, records, *, db=None):
     """Check publication against fresh evidence and catalogue state, even mid-render."""
     try:
-        return _prepare(photos, records or {}).photos == photos
+        current = _CURRENT.get()
+        if current and current.storage_holds.intersection(photos.values()):
+            return False
+        return _prepare(photos, records or {}, db=db).photos == photos
     except Exception:
         logger.warning("Could not revalidate artist photos for publication")
         return False
@@ -149,9 +182,56 @@ def resolve_grid(artists):
     return [resolve(a.name, a, ambiguous=len(candidates[a.name]) > 1) for a in artists]
 
 
+def _report_mismatch(name, failures):
+    if failures is not None:
+        issue = dict(kind='artist_photo', name=name, url=None, reason='storage_hash_mismatch')
+        if issue not in failures:
+            failures.append(issue)
+
+
+def record_storage_issues(settings, failures):
+    """Keep a detected mismatch out of registration until a fresh render succeeds."""
+    records = settings.get('artist_research_v1') or {}
+    failed = {f.get('name') for f in failures if f.get('reason') == 'storage_hash_mismatch'}
+    for name, path in settings.get('artist_photos', {}).items():
+        record = records.get(name)
+        if not isinstance(record, dict) or not path.startswith(_AUTO):
+            continue
+        if name in failed:
+            record['storage_issue'] = 'storage_hash_mismatch'
+        elif path in getattr(_CURRENT.get(), 'verified_keys', set()):
+            record.pop('storage_issue', None)
+
+
+def photo_result(future, name, filename, url, failures):
+    """Collect worker results on the render thread. Never retry a mismatch mid-render."""
+    try:
+        image = future.result()
+    except StorageHashMismatch:
+        logger.warning("Automatic artist photo held: storage_hash_mismatch")
+        current = _CURRENT.get()
+        if current:
+            current.storage_holds.add(filename)
+        _report_mismatch(name, failures)
+        return None
+    except Exception as exc:
+        logger.warning("Artist photo worker failed: %s", type(exc).__name__)
+        image = None
+    current = _CURRENT.get()
+    if current and image is not None and filename and filename.startswith(_AUTO):
+        current.verified_keys.add(filename)
+    if image is None and failures is not None:
+        failures.append(dict(kind='artist_photo', name=name, url=url, reason='fetch_failed'))
+    return image
+
+
 def photo_url(artist, get_url, failures=None):
     """A bad storage key affects this artist only, before the worker pool."""
     if not artist.image_filename or getattr(artist, 'is_comingsoon', False):
+        return None
+    current = _CURRENT.get()
+    if current and artist.image_filename in current.storage_holds:
+        _report_mismatch(artist.name, failures)
         return None
     try:
         return get_url(artist.image_filename)

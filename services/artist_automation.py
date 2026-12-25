@@ -5,6 +5,8 @@ import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import BoundedSemaphore
+from time import monotonic
 
 from services import artist_web as web
 from services.artist_fetch import Batch, phase
@@ -16,6 +18,13 @@ META = "artist_research_v1"
 BATCH = 5
 MAX_SEARCH = 30
 MAX_PAGES = 20
+PROGRESS = "artist_search_progress_v1"
+SEARCH_WORKERS = 3
+SEARCH_START_SECONDS = 45
+_search_slots = BoundedSemaphore(SEARCH_WORKERS)
+_LIMIT = f"1回の調査上限{MAX_SEARCH}組に到達"
+_TIMEOUT = "調査の開始時間上限に到達"
+_FAILED = "調査時に通信・処理エラーが発生しました"
 
 
 def enabled():
@@ -36,6 +45,15 @@ def explicit_kind(overview):
         match=re.fullmatch(r'\s*[■・]?\s*(?:【イベント種別】|イベント種別|公演種別|イベントタイプ)\s*[:：]?\s*(ガールズ|メンズ|girls|mens)(?:イベント)?\s*',line,re.I)
         if match:values.append({'ガールズ':'girls','メンズ':'mens','girls':'girls','mens':'mens'}[match[1].lower()])
     return values[-1] if values else None
+
+
+def _carry_path(checked, original):
+    if checked.get("photo") and checked["photo"] == original.get("photo") and original.get("path"):
+        checked["path"] = original["path"]
+        # Rechecking an official page cannot clear a mismatch at the storage key.
+        # Only a render that verifies the stored bytes can lift this hold.
+        if original.get("storage_issue"):
+            checked["storage_issue"] = original["storage_issue"]
 
 
 def _cached(names, batch=None):
@@ -80,8 +98,7 @@ def _cached(names, batch=None):
             LOG.warning('cached artist evidence held')
             return None
         if value.get('category'):
-            if item.get('path') and value.get('photo') == item.get('photo'):
-                value['path'] = item['path']
+            _carry_path(value, item)
             return n, value
     with ThreadPoolExecutor(max_workers=4) as pool:
         return dict(entry for entry in pool.map(refresh, result.items()) if entry)
@@ -206,12 +223,168 @@ def approved_path(name, path, record, *, batch=None):
     return True, ''
 
 
+def _event_names(event):
+    return list(dict.fromkeys([*(event.get("artists") or []), *(event.get("_timetable_artists") or [])]))
+
+
+def _progress(data, names=None):
+    """Copy JSON progress. A name can never be both searched and awaiting discovery."""
+    if not isinstance(data, dict):
+        data = {}
+    if names is None and "artists" in data:
+        names = _event_names(data)
+    raw = data.get(PROGRESS)
+    if not isinstance(raw, dict):
+        raw = {}
+    allowed = set(names) if names is not None else None
+
+    def entries(field):
+        values = raw.get(field)
+        if not isinstance(values, list):
+            return []
+        return list(dict.fromkeys(n for n in values if isinstance(n, str)
+                                  and (allowed is None or n in allowed)))
+
+    searched = entries("searched")
+    done = set(searched)
+    records = data.get(META)
+    if not isinstance(records, dict):
+        records = {}
+    return dict(searched=searched, remaining=[n for n in entries("remaining") if n not in done],
+                retryable=[n for n in entries("retryable") if n in done
+                           and isinstance(records.get(n), dict) and records[n].get("pending") == _FAILED],
+                reason=_TIMEOUT if raw.get("reason") == _TIMEOUT else _LIMIT)
+
+
+def remaining_names(event_or_settings):
+    """Unsearched names only. Never include a failed search or a rights hold."""
+    return _progress(event_or_settings)["remaining"]
+
+
+def retryable_names(event_or_settings):
+    """Failed discovery batches with one owner-requested retry left."""
+    return _progress(event_or_settings)["retryable"]
+
+
+def _progress_lines(progress):
+    remaining = progress["remaining"]
+    lines = [f'調査済み　{len(progress["searched"])}組（確認保留を含む）', f'未調査　{len(remaining)}組']
+    if remaining:
+        lines.append(f'{progress["reason"]}。「調査続行」で未調査分のみ最大{min(MAX_SEARCH, len(remaining))}組を追加調査します。')
+    if progress["retryable"]:
+        count = len(progress["retryable"])
+        lines.append(f'通信・処理エラー　{count}組。「調査再試行」で失敗分のみ最大{min(count, MAX_SEARCH)}組を各1回再試行できます。')
+    return lines
+
+
+def _discover_groups(queue, missing, batch):
+    """Count every attempted group, even on failure. Never auto-retry a paid call."""
+    deadline = monotonic() + SEARCH_START_SECONDS
+
+    def run(group):
+        # In-flight calls keep their own HTTP timeouts. Do not start another
+        # paid request after the scheduling budget, including time in the queue.
+        if not _search_slots.acquire(timeout=max(0, deadline - monotonic())):
+            return None
+        try:
+            if monotonic() >= deadline:
+                return None
+            return _search(group, missing, batch)
+        finally:
+            _search_slots.release()
+
+    updates, failed = {}, set()
+    with ThreadPoolExecutor(max_workers=SEARCH_WORKERS) as pool:
+        selected = queue[:MAX_SEARCH]
+        groups = [selected[i:i + BATCH] for i in range(0, len(selected), BATCH)]
+        jobs = {pool.submit(run, group): group for group in groups}
+        for job in as_completed(jobs):
+            group = jobs[job]
+            try:
+                rows = job.result()
+                if rows is None:
+                    continue
+            except Exception:
+                LOG.warning("artist search batch unavailable")
+                failed.update(group)
+                rows = {}
+            for name in group:
+                # Replace stale evidence even if discovery returned no candidate.
+                updates[name] = rows.get(name) or dict(input_name=name, validator=web.VERSION,
+                    pending=_FAILED if name in failed else web.IDENTITY_HOLD)
+    return updates, failed
+
+
+def _searchable(name):
+    return 0 < len(name) <= 90 and not re.search(
+        r"(?i)https?://|@|[\r\n]|coming\s*soon|未発表|非公開|調整中|シークレット枠|^TBA$", name
+    )
+
+
+def _advance(progress, names, evidence, wanted, needs_photo, batch, *, initial, queue):
+    # Intersect saved queues with the current cast, catalogue, overrides and
+    # privacy filter. A replay can use newly cached results but never spend.
+    eligible = set(wanted)
+    searched = set(progress["searched"]) | (evidence.keys() - eligible)
+    remaining = [n for n in (wanted if initial else progress["remaining"])
+                 if n in eligible and n not in searched]
+    retryable = [n for n in progress["retryable"] if n in eligible]
+    if initial or queue:
+        selected = retryable if queue == "retryable" else remaining
+        updates, failed = _discover_groups(selected, needs_photo, batch)
+        evidence.update(updates)
+        searched.update(updates)
+        if queue == "retryable":
+            # Even an unsuccessful paid retry exhausts that name's allowance.
+            retryable = [n for n in retryable if n not in updates]
+        else:
+            progress["reason"] = _TIMEOUT if len(updates) < min(len(selected), MAX_SEARCH) else _LIMIT
+            remaining = [n for n in remaining if n not in updates]
+            retryable.extend(n for n in selected if n in failed)
+    progress.update(searched=[n for n in names if n in searched],
+                    remaining=remaining, retryable=retryable)
+
+
+def _refresh(names, records, batch):
+    """Revalidate previous decisions without repeating paid discovery."""
+    def refresh(name):
+        original = records[name]
+        if not isinstance(original, dict):
+            original = {}
+        try:
+            checked = recheck(name, original, need_photo=bool(original.get('photo')), batch=batch)
+        except Exception:
+            checked = dict(pending=web.IDENTITY_HOLD)
+        _carry_path(checked, original)
+        return name, checked
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return dict(pool.map(refresh, [n for n in names if n in records]))
+
+
 @phase
 def research(event, overview, overrides=(), *, batch):
-    """Attach JSON-only provenance to the current draft. No external writes."""
+    """Start discovery once. Replaying a review cannot spend another allowance."""
+    return _research(event, overview, overrides, batch)
+
+
+@phase
+def continue_research(event, overview="", overrides=(), *, retry_failed=False, batch):
+    """Only call for an explicit owner command. Persist the mutated event before reuse."""
+    queue = "retryable" if retry_failed else "remaining"
+    return _research(event, overview, overrides, batch, queue=queue)
+
+
+def _research(event, overview, overrides, batch, *, queue=None, draft=None):
     if not enabled():
         return ""
-    names = list(dict.fromkeys(event.get("artists") or []))
+    names = _event_names(event)
+    progress = _progress(event, names)
+    if queue and not progress[queue]:
+        if draft is not None and _progress(draft.settings)[queue]:
+            # A roster edit can remove every remaining name before a command.
+            draft.settings[PROGRESS] = progress
+        return "再試行できる調査はありません。" if queue == "retryable" else "未調査の出演者はいません。"
     # A blank template listing both options is not a selection.
     explicit = explicit_kind(overview)
     if not explicit and event.get('_event_type_source') == 'explicit' and event.get('event_type') in LABEL:
@@ -237,7 +410,8 @@ def research(event, overview, overrides=(), *, batch):
             and str(known[key(n)].image_filename or '').startswith('artist_research/')}
         event['_saved_auto'] = saved_auto
         # Distinct spellings sharing a normalized key must not create two entries.
-        conflicts = {n for n in names if any(key(x) == key(n) and x != n for x in names)}
+        spellings = Counter(key(n) for n in names)
+        conflicts = {n for n in names if spellings[key(n)] > 1}
         conflicts.update(
             n
             for n in names
@@ -246,46 +420,72 @@ def research(event, overview, overrides=(), *, batch):
         )
         event["_held"] = sorted(conflicts)
         missing = [n for n in missing if n not in conflicts]
+        searched = set(progress["searched"])
+        prior = event.get(META)
+        if not isinstance(prior, dict):
+            prior = {}
+        # A draft is rechecked by attach() below. A standalone event must
+        # refresh now, before its category may be used for a template.
+        if searched and draft is None:
+            evidence = _refresh(progress["searched"], prior, batch)
         try:
-            evidence = _cached(names, batch)
+            fresh = [n for n in names if n not in searched and n not in conflicts]
+            if fresh:
+                evidence.update(_cached(fresh, batch))
         except Exception:
             LOG.warning("artist history unavailable")
-        wanted = list(
-            dict.fromkeys(missing + [n for n in saved_auto if not evidence.get(n,{}).get('photo')]
-                          + [n for n in names if not explicit and n not in evidence])
-        )
-        wanted = [
-            n
-            for n in wanted
-            if n not in conflicts
-            and 0 < len(n) <= 90
-            and not re.search(
-                r"(?i)https?://|@|[\r\n]|coming\s*soon|未発表|非公開|調整中|シークレット枠|^TBA$", n
-            )
-        ][:MAX_SEARCH]
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            tasks = [
-                pool.submit(_search, wanted[i : i + BATCH], set(missing)|set(saved_auto), batch)
-                for i in range(0, len(wanted), BATCH)
-            ]
-            for task in as_completed(tasks):
-                try:
-                    for name, values in task.result().items():
-                        # Current contradictions must replace, never merge with, an
-                        # older positive category/photo from the same act.
-                        evidence[name] = values
-                except Exception:
-                    LOG.warning("artist search batch unavailable")
+        needs_photo = set(missing) | set(saved_auto)
+        candidates = [n for n in [*missing, *saved_auto] if not evidence.get(n, {}).get("photo")]
+        if not explicit:
+            candidates.extend(n for n in names if not evidence.get(n, {}).get("category"))
+        wanted = [n for n in dict.fromkeys(candidates) if n not in conflicts and _searchable(n)]
+        _advance(progress, names, evidence, wanted, needs_photo, batch,
+                 initial=PROGRESS not in event, queue=queue)
     except Exception:
         LOG.warning("artist research unavailable")
         return "出演者の自動調査を保留しました。"
     event[META] = evidence
-    kind = explicit or (None if conflicts else infer(names, evidence))
-    event["event_type"] = kind
-    event['_event_type_source'] = 'explicit' if explicit else 'official' if kind else None
-    if not kind:
-        return "種別保留（混合または根拠不足）。必要なら【イベント種別】ガールズ／メンズを指定してください。"
-    return ("種別指定：" if explicit else "出演者の公式情報から判定：") + LABEL[kind]
+    event[PROGRESS] = progress
+    if draft is None:
+        kind = explicit or (None if conflicts else infer(names, evidence))
+        event["event_type"] = kind
+        event['_event_type_source'] = 'explicit' if explicit else 'official' if kind else None
+    else:
+        # Carry prior rows only into attach's fresh validation. Never replace
+        # the result of a retry or infer a category from unvalidated history.
+        photos = draft.settings.get("artist_photos", {})
+        for n in searched:
+            if n in evidence or not isinstance(prior.get(n), dict):
+                continue
+            evidence[n] = prior[n]
+            path = photos.get(n)
+            if str(path).startswith("artist_research/") and prior[n].get("path") == path:
+                saved_auto.setdefault(n, path)
+        attach(event, draft)
+        kind = event.get("event_type")
+        evidence = draft.settings[META]
+    if kind:
+        note = ("種別指定：" if explicit else "出演者の公式情報から判定：") + LABEL[kind]
+    else:
+        note = "種別保留（混合または根拠不足）。必要なら【イベント種別】ガールズ／メンズを指定してください。"
+    proof = "path" if draft is not None else "photo"
+    held = conflicts | {n for n in needs_photo.difference(progress["remaining"])
+                        if not evidence.get(n, {}).get(proof) or evidence[n].get("storage_issue")}
+    return "\n".join([note, *_progress_lines(progress), f"確認保留　{len(held)}組"])
+
+
+@phase
+def continue_draft(draft, *, retry_failed=False, batch):
+    """Continue a restored project on owner request. Caller re-renders and saves."""
+    settings = draft.settings
+    event = dict(artists=draft_names(draft), event_type=draft.flyer_settings.get("event_type"),
+                 _event_type_source=settings.get("_event_type_source"))
+    event[META] = settings.get(META, {})
+    event[PROGRESS] = settings.get(PROGRESS)
+    overrides = [n for n, path in settings.get("artist_photos", {}).items()
+                 if path and not str(path).startswith("artist_research/")]
+    queue = "retryable" if retry_failed else "remaining"
+    return _research(event, "", overrides, batch, queue=queue, draft=draft)
 
 
 @phase
@@ -299,17 +499,14 @@ def prepare(event, names, settings, *, batch):
                 and event.get('event_type') in LABEL else None)
     source_records=event.get(META) or {}
     if not isinstance(source_records,dict): source_records={}
-    event_names=list(dict.fromkeys(list(event.get('artists') or [])+list(names)))
-    def refresh(name):
-        original=source_records.get(name,{})
-        if not isinstance(original,dict): original={}
-        try: checked=recheck(name,original,need_photo=bool(original.get('photo')),batch=batch)
-        except Exception: checked=dict(pending=web.IDENTITY_HOLD)
-        if checked.get('photo') and checked.get('photo')==original.get('photo') and original.get('path'):
-            checked['path']=original['path']
-        return name,checked
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        current=dict(pool.map(refresh,[n for n in event_names if n in source_records]))
+    names = list(dict.fromkeys(names))
+    event_names = list(dict.fromkeys(list(event.get("artists") or []) + names))
+    current = _refresh(event_names, source_records, batch)
+    if PROGRESS in event:
+        settings[PROGRESS] = _progress(event, names)
+    else:
+        settings.pop(PROGRESS, None)
+    remaining = set(remaining_names(settings))
     event[META]=current
     event['event_type']=explicit or (None if event.get('_held') else infer(event_names,current))
     event['_event_type_source'] = 'explicit' if explicit else 'official' if event['event_type'] else None
@@ -320,12 +517,15 @@ def prepare(event, names, settings, *, batch):
     records = {}
     photos = settings.setdefault("artist_photos", {})
     pending = {}
-    for name in dict.fromkeys(names):
+    for name in names:
         row = dict(event[META].get(name, {}))
         if row:
             records[name] = row
         automatic = str(photos.get(name, '')).startswith('artist_research/')
-        if name in event.get("_held", []) and (automatic or name not in photos):
+        if name in remaining and (automatic or name not in photos):
+            photos.pop(name, None)
+            records[name] = dict(unsearched=settings[PROGRESS]["reason"])
+        elif name in event.get("_held", []) and (automatic or name not in photos):
             photos.pop(name, None)
             row.pop('path', None)
             records.setdefault(name, row)["pending"] = "表記・重複候補を確認"
@@ -336,6 +536,7 @@ def prepare(event, names, settings, *, batch):
                 pending[name] = row
             if automatic:
                 photos.pop(name,None)
+    previous = settings.get(META)
     settings[META] = records
     # Only the fresh, page-validated rows above may reach staging. Decide once
     # per URL even when one performer already has a file and another is new.
@@ -358,6 +559,9 @@ def prepare(event, names, settings, *, batch):
                 records[n] = checked
                 if path is None: continue
                 photos[n] = path
+                old = previous.get(n) if isinstance(previous, dict) else None
+                if isinstance(old, dict) and old.get("path") == path and old.get("storage_issue"):
+                    records[n]["storage_issue"] = old["storage_issue"]
                 records[n]['path'] = path
                 records[n].pop("pending", None)
             except Exception:
@@ -427,22 +631,31 @@ def finish(settings, names, *, batch):
     except Exception:
         catalog,available = [],False
         LOG.warning('artist catalogue unavailable after project save')
+    progress = _progress(settings, names)
+    remaining = set(progress["remaining"])
     counts = dict(registered=0,new=0,added=0,held=0,manual=0)
     held,done = [],[]
+    category_only = 0
+    by_name = {}
+    for artist in catalog:
+        by_name.setdefault(key(artist.name), []).append(artist)
+
     def candidate(n):
-        items = [a for a in catalog if key(a.name)==key(n)]
+        items = by_name.get(key(n), [])
         conflict = bool(items) and (len(items)!=1 or items[0].is_deleted or items[0].name!=n)
         return (items[0] if items and not conflict else None), conflict
 
     # Network work only in workers. ORM sessions and writes stay on the caller.
     def validate(n):
         try:
+            if settings[META].get(n, {}).get('storage_issue'):
+                return n, (False, '保管画像が一致しないため再取得が必要です')
             return n, approved_path(n, settings['artist_photos'][n],
                                     settings[META].get(n), batch=batch)
         except Exception:
             return n, (False, web.RIGHTS_HOLD)
 
-    pending = [n for n in names if available and not candidate(n)[1]
+    pending = [n for n in names if available and n not in remaining and not candidate(n)[1]
                and str(settings.get("artist_photos", {}).get(n)).startswith("artist_research/")]
     with ThreadPoolExecutor(max_workers=4) as pool:
         approvals = dict(pool.map(validate, pending))
@@ -450,6 +663,14 @@ def finish(settings, names, *, batch):
         row = settings.get(META, {}).get(n)
         path = settings.get("artist_photos", {}).get(n)
         existing, conflict = candidate(n)
+        if n in remaining:
+            # A manual photo may already be usable while the event category
+            # still needs discovery. Keep that status visible without writing.
+            preserved = path or (existing.image_filename if existing else None)
+            if available and not conflict and preserved and not str(preserved).startswith("artist_research/"):
+                counts['registered' if existing and existing.image_filename else 'manual'] += 1
+                category_only += 1
+            continue
         reason = ''
         if not available:
             reason = '登録状況を再確認できないため保留しました。案件は保存済みです'
@@ -479,12 +700,17 @@ def finish(settings, names, *, batch):
         held.append((n,reason))
     report = ['【アーティスト調査結果】',f'出演者数　{len(names)}組',f'登録済み　{counts["registered"]}組',
         f'新規登録　{counts["new"]}組',f'写真追加　{counts["added"]}組',f'確認保留　{counts["held"]}組']
+    if PROGRESS in settings:
+        report.extend(_progress_lines(progress))
+    if category_only:
+        report.append(f'未調査のうち{category_only}組は種別のみ（登録済み・手動素材を維持）')
     if counts['manual']: report.append(f'手動素材　{counts["manual"]}組（共通一覧には未登録）')
     if held:
         report += ['','【確認が必要なアーティスト】']
         for i,(name,reason) in enumerate(held,1):
             report += [f'{i}. {name}',reason]
-        report += ['','上記以外の処理は完了しています。']
+        if not remaining:
+            report += ['','上記以外の処理は完了しています。']
     if done: report += ['','【登録・維持した素材】']+done
     return '\n'.join(report)[:3500]
 
@@ -512,30 +738,50 @@ def render_evidence_current(settings):
 
 
 def review(result, overview, overrides=()):
-    if enabled() and not result.get("questions") and result.get("event"):
-        if result.get("parts"):
-            event = result["event"]
-            # Include performers present only in the timetable without changing grid order.
-            extended = dict(
-                event,
-                artists=list(
-                    dict.fromkeys(
-                        event.get("artists", [])
-                        + [
-                            r["artist"]
-                            for p in result["parts"]
-                            for r in p["rows"]
-                            if r.get("artist")
-                        ]
-                    )
-                ),
-            )
-            note = research(extended, overview, overrides)
-            event.update({k: v for k, v in extended.items() if k != "artists"})
-            result.setdefault("warnings", []).append(note)
-            return
-        note = research(result["event"], overview, overrides)
-        result.setdefault("warnings", []).append(note)
+    _review(result, overview, overrides)
+
+
+def continue_review(result, overview, overrides=(), *, retry_failed=False):
+    """Update the editable event and only our own warning after an owner command."""
+    return _review(result, overview, overrides, continuing=True, retry_failed=retry_failed)
+
+
+def _review(result, overview, overrides, *, continuing=False, retry_failed=False):
+    if not enabled() or not isinstance(result, dict) or result.get("questions"):
+        return ""
+    event = result.get("event")
+    if not isinstance(event, dict) or not event:
+        return ""
+    if continuing:
+        outstanding = retryable_names if retry_failed else remaining_names
+        if not outstanding(event):
+            return ""
+
+    # Retain timetable-only names for continuation without changing grid order.
+    if result.get("parts"):
+        grid = set(event.get("artists") or [])
+        event["_timetable_artists"] = list(dict.fromkeys(
+            r["artist"] for p in result["parts"] for r in p["rows"]
+            if r.get("artist") and r["artist"] not in grid
+        ))
+    else:
+        event.pop("_timetable_artists", None)
+
+    if continuing:
+        note = continue_research(event, overview, overrides, retry_failed=retry_failed)
+    else:
+        note = research(event, overview, overrides)
+    if note:
+        warnings = result.setdefault("warnings", [])
+        previous = result.get("_artist_research_note")
+        # Preserve unrelated warnings, including similar wording and later edits.
+        if previous and previous in warnings:
+            index = len(warnings) - 1 - warnings[::-1].index(previous)
+            warnings[index] = note
+        else:
+            warnings.append(note)
+        result["_artist_research_note"] = note
+    return note
 
 
 def draft_names(draft):

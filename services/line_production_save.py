@@ -8,7 +8,7 @@ def persist(draft, rows, images, expected_revision, token):
     from database import SessionLocal, TimetableProject
     from repositories import project_repo, timetable_repo
     from services.production_update import fingerprint, ProjectChanged
-    from services.project_previews import prepare_for_settings, KEY
+    from services.project_previews import prepare_for_settings, KEY, require_current
     from sqlalchemy import text
     if not token or len(token) != 32:
         raise ValueError('保存要求の識別子が不正です。')
@@ -45,6 +45,7 @@ def persist(draft, rows, images, expected_revision, token):
             flyer = json.loads(project.flyer_json)
             flyer[KEY] = payload
             project.flyer_json = json.dumps(flyer, ensure_ascii=False)
+        require_current(payload, draft.settings, db=db)
         db.commit()
         return project.id
     except Exception:

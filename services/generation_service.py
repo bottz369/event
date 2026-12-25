@@ -274,6 +274,8 @@ def _render_grid_image_for_project(
                 **({'photo_offsets': grid['photo_offsets']} if grid.get('photo_offsets') else {}),
             )
         if img is not None:
+            from services.production_layout import grid_height
+            img.info["flyer_min_height"] = grid_height(len(artists), row_counts)
             validate_output(img)
         return img
 
@@ -386,6 +388,9 @@ def _render_tt_image_for_project(
                 columns=tt_columns, failures=failures, style=settings.get("tt_style"),
             )
         if img is not None:
+            if not settings.get("production_timetable_pending"):
+                from services.production_layout import timetable_height
+                img.info["flyer_min_height"] = timetable_height(len(gen_list), tt_columns)
             validate_output(img)
         return img
 
@@ -501,20 +506,11 @@ def build_flyer_kwargs_for_project(project_id: int, variant: str = "grid") -> Op
     styles["event_free_notices"] = event_config.get("free_notices", "")
     styles['partner_logos'] = event_project.settings.get('partner_logos', []) if event_project else []
 
-    # --- ★view の「🔗 縦横比を固定」の再現(views/flyer.py:366 / 374) ---
-    # grid_link / tt_link は FLYER_KEY_REGISTRY で persist=False = DB に保存されない
-    # UI 専用フラグで既定 True。view は毎 render で
-    #   if st.session_state.flyer_grid_link: st.session_state.flyer_grid_scale_h = new_w
-    # を実行するため、リンク ON のときは「高さ % = 幅 %」になる。
-    # API にはセッションが無く、常に「アプリを開き直した直後」= リンク ON 相当なので
-    # ここで同じ写像を行う。これをしないと、DB に scale_h が別値で残っている
-    # プロジェクトでアプリ画面と API 出力が食い違う(実データで検出済み)。
-    # ※ DB の scale_h が開くだけで潰れる件はアプリ側の別バグ。ここでは「view と同じ
-    #   出力を返す」ことを優先し、挙動を勝手に変えない。
-    if flyer.get("grid_link", True):
-        styles["grid_scale_h"] = styles.get("grid_scale_w")
-    if flyer.get("tt_link", True):
-        styles["tt_scale_h"] = styles.get("tt_scale_w")
+    # Link toggles only synchronize on a slider change. A saved independent
+    # height is part of the reviewed artwork, even after reopening the editor.
+    for kind in _FLYER_VARIANTS:
+        if kind + "_scale_h" not in flyer:
+            styles[kind + "_scale_h"] = styles[kind + "_scale_w"]
 
     # --- variant 差分(view の s_grid / s_tt と同じ 3 キー) ---
     prefix = "grid" if variant == "grid" else "tt"
@@ -673,9 +669,12 @@ def render_flyer_png_for_project(
         gc.collect()
 
         try:
-            img, _meta = create_flyer_image_shadow(
+            img, meta = create_flyer_image_shadow(
                 main_source=main_img, failures=failures, **kwargs
             )
+            if img is not None and kwargs["styles"]:
+                from services.production_layout import require_valid
+                require_valid(meta, main_img.info.get("flyer_min_height", 0))
         finally:
             # 4000x3000 級 RGBA を合成後に抱えたままにしない
             main_img = None

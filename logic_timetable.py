@@ -1,5 +1,6 @@
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 from models.timetable_style import normalize_style
+from services import project_media
 import logging
 import math
 import os
@@ -32,9 +33,7 @@ logger = logging.getLogger(__name__)
 #   {"kind": "artist_photo"|"flyer_bg"|"flyer_logo",
 #    "name": <str|None>, "url": <str|None>, "reason": <str>}
 # ★スレッド安全: worker 内では logging のみ(logging はスレッド安全)。
-#   構造化エントリの収集は必ずメインスレッドで、全 future 解決後に
-#   name_to_url と image_cache を突合して行う(contextvars は executor へ
-#   伝播しないので使わない)。
+#   構造化エントリの収集はメインスレッドで project_media.photo_result が行う。
 # ★空 URL / 空パス由来の None は失敗ではない(ログも failure も出さない)。
 # =========================================================
 
@@ -64,7 +63,7 @@ def get_font(path, size):
             except Exception: continue
     return ImageFont.load_default()
 
-def load_image(path_or_url):
+def load_image(path_or_url, filename=None):
     """パス/URL から画像を読む。失敗は None(挙動不変)だが §5 で WARNING を出す。"""
     if not path_or_url: return None  # 空は失敗ではない(ログも出さない)
     try:
@@ -76,10 +75,20 @@ def load_image(path_or_url):
                     path_or_url, response.status_code,
                 )
                 return None
-            return Image.open(BytesIO(response.content)).convert("RGBA")
+            data = project_media.checked_photo_bytes(response.content, filename, url=path_or_url)
+            return Image.open(BytesIO(data)).convert("RGBA")
         if os.path.exists(path_or_url):
-             return Image.open(path_or_url).convert("RGBA")
+            if filename and not filename.startswith('artist_research/'):
+                return Image.open(path_or_url).convert("RGBA")
+            with open(path_or_url, 'rb') as file:
+                data = project_media.checked_photo_bytes(file.read(), filename, url=path_or_url)
+            return Image.open(BytesIO(data)).convert("RGBA")
         logger.warning("image load failed: path=%r reason=not_found", path_or_url)
+        return None
+    except project_media.StorageHashMismatch:
+        if filename is not None:
+            raise
+        logger.warning("Automatic artist photo held: storage_hash_mismatch")
         return None
     except Exception as e:
         logger.warning(
@@ -125,7 +134,8 @@ def _load_and_fit_tt(url, target_w, target_h, filename=None, photo_cover=False):
                 url, response.status_code,
             )
             return None
-        im = Image.open(BytesIO(response.content))
+        data = project_media.checked_photo_bytes(response.content, filename, url=url)
+        im = Image.open(BytesIO(data))
         try:
             im.draft("RGB", (target_w, target_h))
         except Exception:
@@ -139,6 +149,8 @@ def _load_and_fit_tt(url, target_w, target_h, filename=None, photo_cover=False):
             im, (int(target_w), int(target_h)),
             method=Image.Resampling.LANCZOS, centering=(0.5, 0.5),
         )
+    except project_media.StorageHashMismatch:
+        raise
     except Exception as e:
         logger.warning(
             "artist photo load failed: url=%r reason=%s: %s", url, type(e).__name__, e
@@ -156,14 +168,13 @@ def _prefetch_tt_images(timetable_data, db, target_size=None, failures=None, pho
     """Resolve once on the caller thread, then fetch each visible name once."""
     from database import get_image_url
     from services.artist_service import resolve_artists_in_order
-    from services.project_media import photo_url
 
     names = dict.fromkeys(str(row[1]) for row in timetable_data if row and len(row) >= 2 and row[1])
     visible = [name for name in names if name.strip() not in _NO_PHOTO]
     name_to_url = {}
     name_to_filename = {}
     for artist in resolve_artists_in_order(visible, db=db):
-        url = photo_url(artist, get_image_url, failures)
+        url = project_media.photo_url(artist, get_image_url, failures)
         if url:
             name_to_url[artist.name] = url
             name_to_filename[artist.name] = artist.image_filename
@@ -182,30 +193,11 @@ def _prefetch_tt_images(timetable_data, db, target_size=None, failures=None, pho
                     for (name, url) in name_to_url.items()
                 }
             else:
-                future_to_name = {executor.submit(load_image, url): name for (name, url) in name_to_url.items()}
-            for fut in future_to_name:
-                name = future_to_name[fut]
-                try:
-                    image_cache[name] = fut.result()
-                except Exception as e:
-                    logger.warning(
-                        "artist photo worker failed: name=%r url=%r reason=%s: %s",
-                        name, name_to_url.get(name), type(e).__name__, e,
-                    )
-                    image_cache[name] = None
-
-    # §5: 失敗の構造化収集は【メインスレッド】で、全 future 解決後に行う。
-    # 「取得を試みた(url があった)のに結果が None」= 失敗。
-    # 画像未設定(url が無い)アーティストは name_to_url に入らないので数えない。
-    if failures is not None:
-        for name, url in name_to_url.items():
-            if image_cache.get(name) is None:
-                failures.append({
-                    "kind": "artist_photo",
-                    "name": name,
-                    "url": url,
-                    "reason": "fetch_failed",
-                })
+                future_to_name = {executor.submit(load_image, url, name_to_filename[name]): name
+                                  for name, url in name_to_url.items()}
+            for future, name in future_to_name.items():
+                image_cache[name] = project_media.photo_result(
+                    future, name, name_to_filename[name], name_to_url[name], failures)
 
     return image_cache
 

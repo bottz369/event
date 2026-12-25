@@ -135,14 +135,39 @@ def _preview_messages(s):
     if not current_pair(s.package['draft'], s.package['images']):
         s.stage='review'
         return [_controls(s,'アー写の最新確認が必要です。「確認して生成」で画像を作り直してください。', [('確認して生成','preview')])]
-    main=_transport();messages=[]
-    for variant,data in s.package['images'].items():
-        name='ai_'+s.token+'_'+str(s.revision)+'_'+variant
-        original=main.upload_generated_png(data,0,name)
-        thumbnail=main.upload_generated_png(main.build_preview_png(data),0,name+'_preview')
-        if not original or not thumbnail:raise ValueError('完成画像を配信できませんでした。「確認」で再表示してください。画像生成は再実行しません。')
-        messages.append(main.build_image_message(original,thumbnail))
-    failures=[f.get('name','') for f in s.package.get('failures',[]) if f.get('name')]
+    from bot import image_delivery
+    from services import project_previews, production_update
+    package = s.package
+    draft = package['draft']
+    signature = project_previews.source_signature(draft.settings)
+    revision = s.revision
+    names = {}
+    for variant in package['images']:
+        name = f'ai_{s.token}_{revision}_{variant}'
+        names[variant] = (name, name + '_preview')
+
+    def current_version():
+        if (s.revision != revision or s.package is not package
+                or not project_previews.rendered_matches(package['images'], draft.settings,
+                                                         draft.flyer_settings.get(project_previews.KEY))
+                or not project_previews.sources_current(draft.settings, signature)):
+            return False
+        if s.target_id:
+            production_update.ensure_current(s.target_id, s.baseline['revision'])
+        return True
+
+    try:
+        messages = image_delivery.stage(_transport(), package['images'], 0, names,
+                                        current_version, automatic=bool(signature['evidence']))
+    except image_delivery.DeliveryHeld as exc:
+        if str(exc) == image_delivery.UPLOAD:
+            return [_text('画像の送信準備に失敗しました。「確認」で再試行できます。')]
+        s.stage = 'review'
+        return [_controls(s, str(exc), [('確認して生成','preview')])]
+    failures=[f['name'] for f in package.get('failures', [])
+              if f.get('name') and f.get('reason') != 'storage_hash_mismatch']
+    if package.get('photo_warnings'):
+        messages += _chunks('\n'.join(package['photo_warnings']))
     if failures:messages+=_chunks('アー写を確認：'+'、'.join(dict.fromkeys(failures)))
     label='このプロジェクトを更新' if s.target_id else '保存する'
     text=(f'完成プレビューです。「{label}」でプロジェクト #{s.target_id} の概要・タイムテーブル・完成画像を更新します。'
@@ -151,8 +176,8 @@ def _preview_messages(s):
     return messages
 
 
-def _status(s):
-    if s.busy:return [_text('処理中です。完了後に通知します。')]
+def _status(s, *, worker=False):
+    if s.busy and not worker:return [_text('処理中です。完了後に通知します。')]
     if s.stage=='choose':return _project_choices_message(s)
     if s.project_id:return [_text(f'プロジェクト #{s.project_id} '+('を更新しました。' if s.target_id else 'に保存済みです。')+'アプリの一覧からも確認・編集できます。'+('\n'+s.artist_report if s.artist_report else ''))]
     if s.uncertain:return [_text('保存結果をアプリの一覧で確認してください。重複防止のため、この下書きは再保存できません。')]
@@ -281,6 +306,8 @@ def _render(s):
         from services import artist_automation
         artist_automation.attach(s.result['event'],draft,s.overview+'\n'+s.correction)
     s.package=production.render_package(draft,rows,bg,logo,template=template)
+    from bot.image_delivery import photo_warnings
+    s.package['photo_warnings'] = photo_warnings(draft, s.package)
     s.package['asset_ids'].update(reused)
     s.stage='preview'
 
@@ -312,6 +339,9 @@ def _save(s):
             s.project_id=production.persist_new_project(package['draft'],package['rows'],images=package['images'])
     except OutputStorageError:
         s.uncertain=False
+        s.package=None
+        s.stage='review'
+        s.revision+=1
         raise
     except Exception as exc:
         from services.production_update import ProjectChanged
@@ -331,6 +361,13 @@ def _run(user,s,config,action,message=None):
             baseline=production_update.load_target(int(message['project_id']))
             s.target_id=baseline['draft'].id;s.baseline=baseline;s.revision+=1;s.stage='collect'
         elif action=='analyze':_analyze(s)
+        elif action in ('continue_research','retry_research'):
+            from services import artist_automation
+            note = artist_automation.continue_review(s.result, s.overview+'\n'+s.correction,
+                                                     retry_failed=action=='retry_research')
+            if not note:
+                raise ValueError('対象の出演者はいません。追加の検索は行っていません。')
+            _invalidate(s, parsed=True)
         elif action=='preview':_render(s)
         elif action=='save':_save(s)
         elif action=='file':
@@ -341,8 +378,10 @@ def _run(user,s,config,action,message=None):
             from services.image_studio import open_image,png
             data=png(open_image(_download(message,config,20*1024*1024)))
             setattr(s,s.image_target,data);s.image_target='';_invalidate(s,parsed=True)
+        # Hold the session's busy flag until every preview check has finished.
+        messages = _status(s, worker=True)
         with LOCK:s.busy=False;s.touched=time.time()
-        _push(user,_status(s),config)
+        _push(user,messages,config)
     except Exception as exc:
         with LOCK:s.busy=False;s.touched=time.time()
         # Never expose transport bodies, credentials or internal exceptions to LINE.
@@ -409,6 +448,8 @@ def handle(event,config):
             # image publishing may take time, so never hold the webhook for it.
             if s.stage=='preview':action='status'
             else:respond(_status(s));return True
+        elif text in ('調査続行', '調査再試行') and s.stage=='review' and s.result:
+            action='retry_research' if text=='調査再試行' else 'continue_research'
         elif event.get('type')=='postback':
             match=re.fullmatch(r'aip\|([0-9a-f]{16})\|(\d{1,6})\|(analyze|preview|save|target:\d{1,12}|projects:\d{1,6})',data)
             if not match or match[1]!=s.token or int(match[2])!=s.revision:

@@ -74,11 +74,13 @@ def _new():
 
 def _images_current(state):
     from services.image_quality import current_pair
-    return (state.get('image_validator')==IMAGE_VALIDATOR and state.get('current')
+    return (state.get('render_ready') and state.get('image_validator')==IMAGE_VALIDATOR and state.get('current')
             and current_pair(state['current']['draft'], state.get('images')))
 
 
 def _status(state):
+    if state.get('uncertain'):
+        return [_text('保存結果の確認待ちです。「保存」で同じ保存要求を確認してください。')]
     if state.get('inbox'):
         from database import get_image_url
         first=state['inbox'][0]
@@ -108,25 +110,48 @@ def _status(state):
         return [_text('フライヤーの会話制作を開始しました。\n公演概要を送ってください。タイムテーブルはPDF・Excel(.xlsx)・CSV・テキストで後から追加できます。\n「背景はクリスマスで生成して」「案件 #54」のように依頼できます。写真はグループ名を添えて送ってください。\nAI解析・背景生成にはAPI料金が発生します。下書きはクラウドで30日間保持します。')]
     draft = current['draft']
     if state.get('images') and not _images_current(state):
-        return [_controls(state,'保存済みプレビューのアー写を最新の基準で再確認する必要があります。「再開」で画像を作り直してください。既存案件は変更していません。')]
+        state['render_ready'] = False
+        return [_controls(state,'保存済みプレビューのアー写の利用条件・生成時の素材を確認できません。「再開」で画像を作り直してください。既存案件は変更していません。')]
     label = f"案件 #{state['project_id']}" if state['project_id'] else '新規案件（未保存）'
     text = f"{label}：{draft.title} {draft.subtitle}\n会場：{draft.venue_name}\n" + ('変更を保存しました。続けて修正を依頼できます。' if state.get('saved') else '下書きです。画像を確認して「保存」すると反映します。')
     if draft.settings.get('production_timetable_pending'):
         text += '\nタイムテーブルは未提供です。出演時刻は作成していません。'
     if state.get('warnings'):
         text += '\n' + '\n'.join(state['warnings'][:5])
-    messages = [_controls(state, text)]
-    for variant, blob in state['images'].items():
+    from bot import image_delivery
+    from services import project_previews, production_update
+    if not state.get('images'):
+        return [_controls(state, text + '\n画像の確認が必要です。「再開」で作り直してください。')]
+    revision = (state['token'], state['revision'], state['project_id'], state.get('baseline'))
+    signature = project_previews.source_signature(draft.settings)
+    names = {}
+    for variant in state['images']:
         if variant == 'tt' and draft.settings.get('production_timetable_pending'):
             continue
-        url = transport._transport().upload_generated_png(blob, state['project_id'] or 0, 'chat_' + variant + '_' + state['token'] + '_' + str(state['revision']))
-        if not url:
-            raise ValueError('作成済み画像の送信準備に失敗しました。下書きは残っています。「確認」で再表示できます。')
-        if url:
-            preview = transport._transport().upload_generated_png(transport._transport().build_preview_png(blob), state['project_id'] or 0,
-                'chat_preview_'+variant+'_'+state['token']+'_'+str(state['revision']))
-            messages.append(transport._transport().build_image_message(url, preview or url))
-    return messages
+        suffix = variant + '_' + state['token'] + '_' + str(state['revision'])
+        names[variant] = ('chat_' + suffix, 'chat_preview_' + suffix)
+
+    def current_version():
+        if (state.get('current') is not current or not state.get('render_ready')
+                or revision != (state['token'], state['revision'], state['project_id'], state.get('baseline'))
+                or state.get('image_validator') != IMAGE_VALIDATOR
+                or not project_previews.rendered_matches(state['images'], draft.settings,
+                                                         draft.flyer_settings.get(project_previews.KEY))
+                or not project_previews.sources_current(draft.settings, signature)):
+            return False
+        if state['project_id'] and state.get('baseline'):
+            production_update.ensure_current(state['project_id'], state['baseline'])
+        return True
+
+    try:
+        images = image_delivery.stage(transport._transport(), state['images'], state['project_id'] or 0,
+                                      names, current_version, automatic=bool(signature['evidence']))
+    except image_delivery.DeliveryHeld as exc:
+        if str(exc) == image_delivery.UPLOAD:
+            return [_controls(state, '画像を送信準備できませんでした。「確認」で再試行してください。')]
+        state['render_ready'] = False
+        return [_controls(state, f'{exc}「再開」で画像を作り直せます。')]
+    return [_controls(state, text), *images]
 
 
 def _remember(state):
@@ -156,7 +181,37 @@ def _render(state):
     state['images'] = package['images']
     state['render_ready'] = True
     state['image_validator'] = IMAGE_VALIDATOR
-    state['warnings'] = [f"素材を確認してください：{f.get('name') or f.get('kind')}" for f in package['failures']]
+    state['warnings'] = _material_warnings(draft, package)
+
+
+def _material_warnings(draft, package):
+    from bot.image_delivery import photo_warnings
+    return photo_warnings(draft, package) + [
+        f"素材を確認してください：{f.get('name') or f.get('kind')}"
+        for f in package.get('failures', []) if f.get('reason') != 'storage_hash_mismatch']
+
+
+def _continue_research(state, retry):
+    from services import artist_automation as auto
+    if not auto.enabled() or state['pending'] or state['questions'] or state.get('inbox'):
+        raise ValueError('調査を続けられません。現在の設定・確認事項をご確認ください。')
+    if state.get('result'):
+        note = auto.continue_review(state['result'], state.get('overview', ''), state.get('incoming_photos', {}),
+                                    retry_failed=retry)
+        if not note:
+            raise ValueError('対象の出演者はいません。追加の検索は行っていません。')
+        return
+    current = state.get('current')
+    if not current:
+        raise ValueError('公演概要を読み取るか、保存済みの案件を選んでください。')
+    draft = current['draft']
+    pending = auto.retryable_names if retry else auto.remaining_names
+    if not pending(draft.settings):
+        raise ValueError('対象の出演者はいません。追加の検索は行っていません。')
+    _remember(state)
+    state['notice'] = auto.continue_draft(draft, retry_failed=retry)
+    # Preserve consumed search budget even if the next composition fails.
+    state.update(images={}, render_ready=False)
 
 
 def _grid_only(event):
@@ -242,6 +297,7 @@ def _build(state):
         state['images'] = package['images']
         state['render_ready'] = True
         state['image_validator'] = IMAGE_VALIDATOR
+        state['warnings'] = _material_warnings(draft, package)
     state['result'] = None
     state['saved'] = False
 
@@ -372,11 +428,13 @@ def _edit(state, text, user, config):
 
 
 def _save(state, user, config):
+    from services import project_previews
     from services import asset_service, line_production_save, production_update
     if not state['current'] or not state['images'] or not state.get('render_ready') or state['pending'] or state['questions'] or state.get('inbox'):
         raise ValueError('修正・画像の確認を終えてから保存してください。')
     if not _images_current(state):
-        raise ValueError('アー写の最新確認が必要です。「再開」で画像を作り直してから保存してください。')
+        state['render_ready'] = False
+        raise ValueError('アー写の利用条件・生成時の素材を確認できません。「再開」で画像を作り直してから保存してください。')
     current = state['current']
     for kind, key in (('background','bg_id'), ('logo','logo_id')):
         if current.get(kind) and not current['draft'].flyer_settings.get(key):
@@ -391,8 +449,8 @@ def _save(state, user, config):
     current['draft'].id = state['project_id']
     try:
         pid = line_production_save.persist(current['draft'], current['rows'], state['images'], state['baseline'], state['save_token'])
-    except (production_update.ProjectChanged,):
-        state['uncertain'] = was_uncertain
+    except (production_update.ProjectChanged, project_previews.OutputStorageError):
+        state.update(uncertain=was_uncertain, render_ready=False, images={})
         raise
     latest = production_update.load_target(pid)
     state.update(project_id=pid, baseline=latest['revision'], uncertain=False, saved=True)
@@ -437,6 +495,12 @@ def _run(user, config, state, action, payload):
             _analyze(state)
         elif action == 'image':
             _attach(state, payload, config)
+        elif action == 'research':
+            _continue_research(state, payload)
+            if not state.get('result'):
+                _checkpoint(user, config, state)
+                before = deepcopy(state)
+                _render(state)
         elif action == 'build':
             _build(state)
             if not state['project_id'] and re.search(r'背景|クリスマス|グリッド|並び|下から|ロゴ', state['overview']):
@@ -466,6 +530,8 @@ def _run(user, config, state, action, payload):
         _checkpoint(user, config, state)
         completed=True
         messages = _status(state)
+        if state.get('images') and not state.get('render_ready'):
+            _checkpoint(user, config, state)
         notice = state.pop('notice', '')
         if notice:
             messages.insert(0, _text(notice))
@@ -476,6 +542,8 @@ def _run(user, config, state, action, payload):
         else:
             cache = state.get('bg_cache', {})
             state.clear(); state.update(before); state.update(busy=False, interrupted=False, bg_cache=cache)
+        if action == 'save' and not state.get('uncertain') and not completed:
+            state.update(images={}, render_ready=False)
         try:
             _checkpoint(user, config, state)
         except store.StoreUnavailable:
@@ -596,6 +664,8 @@ def handle(event, config, queued=False):
                 action = 'redo'
             elif text in ('保存', 'これでOK', 'これで大丈夫です'):
                 action = 'save'
+            elif text in ('調査続行', '調査再試行'):
+                action, payload = 'research', text == '調査再試行'
             elif text in ('この内容で作成', 'この内容で更新'):
                 action = 'build'
             elif text == '画像待ちを解除':

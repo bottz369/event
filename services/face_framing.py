@@ -21,7 +21,9 @@ MAX_CACHE = 512
 
 
 def _path(filename):
-    return 'face_checks/v1/' + hashlib.sha256(filename.encode()).hexdigest() + '.json'
+    # Pre-verification bounds may describe another photo served for this key.
+    prefix = 'face_checks/v2/' if filename.startswith('artist_research/') else 'face_checks/v1/'
+    return prefix + hashlib.sha256(filename.encode()).hexdigest() + '.json'
 
 
 def _read(filename):
@@ -204,7 +206,8 @@ def registration(file_obj, filename):
         data = file_obj.getvalue()
         if len(data) > 20*1024*1024:
             return None
-        image = Image.open(io.BytesIO(data))
+        from services.project_media import checked_photo_bytes
+        image = Image.open(io.BytesIO(checked_photo_bytes(data, filename)))
         if image.width*image.height > 40_000_000:
             return None
         image = image.convert('RGB'); image.thumbnail((1600, 1600))

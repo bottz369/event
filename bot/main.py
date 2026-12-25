@@ -621,96 +621,90 @@ FLYER_VARIANTS = ("grid", "tt")
 _VARIANT_LABEL = {"grid": "アー写グリッド版", "tt": "タイムテーブル版"}
 
 
-def render_flyer_set_for_project(project_id: int) -> Tuple[List[dict], List[dict]]:
-    """pid のフライヤー 2 枚を生成し、(image message のリスト, failures) を返す。
+def _render_project_images(project_id, *, draft):
+    """Finish rendering both variants before exposing any URL, then verify as a batch."""
+    import sys
+    from bot import image_delivery
+    from services import generation_service as gen, project_previews as pp
 
-    ★生成はプロセス内直呼び。Bot と /api は同一 FastAPI プロセスなので HTTP 自己呼び出しはしない。
-      failures は Python の list をそのまま受け取る(X-Missing-Assets ヘッダは
-      外部クライアント用に温存し、ここではパースしない)。
-    生成不能(None)の variant は image message を作らずスキップする。
-    生成の直列化は generation_service 側の _render_lock に任せる(ここで追加ロックしない)。
-    """
-    from services import generation_service  # 遅延 import(bot.main を env 非依存に保つ)
-
-    failures: List[dict] = []
-    messages: List[dict] = []
+    failures = []
     originals = {}
+    try:
+        version, settings = pp.delivery_source(project_id)
+        signature = pp.source_signature(settings)
+    except Exception:
+        logger.warning('Cannot read render source for project %s', project_id)
+        return [], [dict(kind='project_output', reason='source_changed')]
 
-    for variant in FLYER_VARIANTS:
-        try:
-            png = generation_service.render_flyer_png_for_project(
-                project_id, variant=variant, failures=failures
-            )
-        except Exception as e:
-            logger.error(
-                "flyer render failed: pid=%s variant=%s: %s", project_id, variant, e,
-                exc_info=True,
-            )
-            continue
-        if not png:
-            logger.warning("flyer not generated: pid=%s variant=%s", project_id, variant)
-            continue
+    from services.production_layout import LayoutError
+    from services.project_media import render_context
+    try:
+        # One pair uses one set of photo choices and storage holds. Each
+        # publication check below obtains fresh evidence outside this scope.
+        with render_context(settings):
+            for variant in (DRAFT_VARIANTS if draft else FLYER_VARIANTS):
+                try:
+                    if draft:
+                        render = (gen.render_grid_png_for_project if variant == 'grid'
+                                  else gen.render_timetable_png_for_project)
+                        png = render(project_id, failures=failures)
+                    else:
+                        png = gen.render_flyer_png_for_project(project_id, variant=variant, failures=failures)
+                    if png:
+                        originals[variant] = png
+                except LayoutError:
+                    raise
+                except Exception as exc:
+                    logger.warning('Render failed for %s (%s): %s', project_id, variant, type(exc).__name__)
+    except LayoutError:
+        failures.append(dict(kind='project_output', reason='layout'))
+        return [], failures
+    except Exception:
+        failures.append(dict(kind='project_output', reason='source_changed'))
+        return [], failures
+    if not originals:
+        return [], failures
 
-        originals[variant] = png
-        original_url = upload_generated_png(png, project_id, variant)
-        if not original_url:
-            continue
-        preview_url = upload_generated_png(
-            build_preview_png(png), project_id, "%s_preview" % variant
-        )
-        messages.append(build_image_message(original_url, preview_url or original_url))
+    def current():
+        latest, context = pp.delivery_source(project_id)
+        return latest == version and pp.sources_current(context, signature)
 
-    if len(originals) == 2:
-        try:
-            from services.project_previews import save
-            save(project_id, originals)
-        except Exception:
-            logger.exception('Could not store latest flyer set: pid=%s', project_id)
-            failures.append(dict(kind='project_output', name=None, url=None, reason='save_failed'))
-    return (messages, failures)
+    def save(images):
+        if not pp.save(project_id, images, settings=settings, expected_source=version):
+            raise pp.OutputStorageError('画像を保存できませんでした。')
+
+    # Keep the existing single-variant fallback for manual projects. A failed
+    # automatic pair must never leave a partial delivery or replace a good pair.
+    protected = bool(signature['evidence'])
+    if protected and len(originals) != 2:
+        failures.append(dict(kind='project_output', reason='incomplete'))
+        return [], failures
+    prefix = 'draft_' if draft else ''
+    names = {k: (prefix+k, prefix+k+'_preview') for k in originals}
+    try:
+        messages = image_delivery.stage(
+            sys.modules[__name__], originals, project_id, names, current,
+            automatic=protected, finalize=save if not draft and len(originals) == 2 else None)
+        return messages, failures
+    except (pp.SourceChanged, image_delivery.DeliveryHeld) as exc:
+        reason = 'upload_failed' if str(exc) == image_delivery.UPLOAD else 'source_changed'
+    except Exception as exc:
+        logger.warning('Publication stopped for %s: %s', project_id, type(exc).__name__)
+        reason = 'save_failed'
+    failures.append(dict(kind='project_output', reason=reason))
+    return [], failures
 
 
-# 段階C C-2: たたき台として返す画像(styled フライヤーは標準テンプレ確定後)
+def render_flyer_set_for_project(project_id: int) -> Tuple[List[dict], List[dict]]:
+    return _render_project_images(project_id, draft=False)
+
+
 DRAFT_VARIANTS = ("tt", "grid")
 _DRAFT_VARIANT_LABEL = {"tt": "タイムテーブル", "grid": "アー写グリッド"}
 
 
 def render_draft_set_for_project(project_id: int) -> Tuple[List[dict], List[dict]]:
-    """pid の TT 画像とアー写グリッド画像を生成し、(image message, failures) を返す。
-
-    render_flyer_set_for_project と同型だが、合成前の素の 2 枚を返す。
-    アー写が未登録の枠は logic_grid が黒プレースホルダで描く(C-6a)ので、
-    出演者が 1 人も登録されていない新規イベントでも穴あきにならない。
-    """
-    from services import generation_service  # 遅延 import(bot.main を env 非依存に保つ)
-
-    renderers = {
-        "tt": generation_service.render_timetable_png_for_project,
-        "grid": generation_service.render_grid_png_for_project,
-    }
-
-    failures: List[dict] = []
-    messages: List[dict] = []
-    for variant in DRAFT_VARIANTS:
-        try:
-            png = renderers[variant](project_id, failures=failures)
-        except Exception as e:
-            logger.error("draft render failed: pid=%s variant=%s: %s",
-                         project_id, variant, e, exc_info=True)
-            continue
-        if not png:
-            logger.warning("draft not generated: pid=%s variant=%s", project_id, variant)
-            continue
-
-        original_url = upload_generated_png(png, project_id, "draft_%s" % variant)
-        if not original_url:
-            continue
-        preview_url = upload_generated_png(
-            build_preview_png(png), project_id, "draft_%s_preview" % variant
-        )
-        messages.append(build_image_message(original_url, preview_url or original_url))
-
-    return (messages, failures)
+    return _render_project_images(project_id, draft=True)
 
 
 # #4 案2: アー写グリッドに未登録の名前があったときの案内。
@@ -792,12 +786,15 @@ def build_failure_notice(failures: List[dict]) -> Optional[str]:
     """
     if not failures:
         return None
-    photos, others, unregistered = [], [], []
+    photos, others, unregistered, mismatch = [], [], [], []
     for f in failures:
         kind = f.get("kind")
         if kind == "artist_photo":
             name = f.get("name")
-            if name and name not in photos:
+            if name and f.get('reason') == 'storage_hash_mismatch':
+                if name not in mismatch:
+                    mismatch.append(name)
+            elif name and name not in photos:
                 photos.append(name)
         elif kind == "flyer_bg":
             others.append("背景画像")
@@ -809,7 +806,20 @@ def build_failure_notice(failures: List[dict]) -> Optional[str]:
                 unregistered.append(name)
 
     blocks = []
+    for failure in failures:
+        if failure.get('kind') == 'project_output':
+            from bot import image_delivery
+            blocks.append({
+                'source_changed': image_delivery.RECHECK,
+                'upload_failed': image_delivery.UPLOAD,
+                'incomplete': '画像が揃わなかったため、配布を中止しました。',
+                'layout': '文字の重なりや配置を確認できなかったため、配布を中止しました。',
+            }.get(failure.get('reason'), '画像を保存できなかったため、配布を中止しました。'))
+            break
 
+    if mismatch:
+        blocks.append('保存済みのアー写と取得内容が一致しないため代替表示にしました。再取得してください。\n'
+                      + ' / '.join(mismatch))
     parts = []
     if photos:
         parts.append("アー写: " + " / ".join(photos))
@@ -1103,6 +1113,8 @@ def _parse_intake_and_reply(text: str, reply_token: str, config: BotConfig, owne
         echo = event_intake.format_intake_echo(parsed)
         if note:
             echo += "\n" + note + "\n作成ボタンで新規登録に進みます。確認済みの宣材は保存後に登録します。"
+            if auto.remaining_names(data) or auto.retryable_names(data):
+                echo += "\n追加調査は作成後に「案件 #番号」で開き、調査コマンドを送ってください。"
         if not draft_id:
             # 取り置きに失敗したらボタンを出さない(押しても作れないボタンを出さない)
             logger.error("intake draft could not be saved; replying echo only")
@@ -1219,8 +1231,7 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
             if report:
                 notice += "\n" + report
             if failures:
-                notice += "\n画像の確認：" + "、".join(dict.fromkeys(
-                    f.get("name") or f.get("kind") or "画像" for f in failures))[:550]
+                notice += "\n" + (build_failure_notice(failures) or "画像の一部を確認してください。")[:650]
             if not _push(owner, messages + [dict(type="text",text=notice)], config):
                 logger.warning("intake result push failed: pid=%s", pid)
                 try:
@@ -1451,7 +1462,7 @@ def _update_photo_and_reply(project_id: int, artist: str, message_id: str,
     else:
         messages.append({
             "type": "text",
-            "text": "画像の再生成に失敗しました(アー写の更新は完了しています)。",
+            "text": build_failure_notice(failures) or "画像の再生成に失敗しました(アー写の更新は完了しています)。",
         })
     reply_messages(reply_token, messages, config.channel_access_token)
 
@@ -1523,7 +1534,7 @@ def _register_artist_and_reply(project_id: int, artist: str, message_id: str,
     else:
         messages.append({
             "type": "text",
-            "text": "画像の再生成に失敗しました(アー写の登録は完了しています)。",
+            "text": build_failure_notice(failures) or "画像の再生成に失敗しました(アー写の登録は完了しています)。",
         })
     reply_messages(reply_token, messages, config.channel_access_token)
 
@@ -1571,7 +1582,7 @@ def _regenerate_and_reply(project_id: int, reply_token: str,
     if not messages:
         reply_text(
             reply_token,
-            "このイベントの画像を生成できませんでした(出演者やタイムテーブルの設定をご確認ください)。",
+            build_failure_notice(failures) or "このイベントの画像を生成できませんでした(出演者やタイムテーブルの設定をご確認ください)。",
             config.channel_access_token,
         )
         return

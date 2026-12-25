@@ -13,6 +13,7 @@ import json
 import pytest
 
 from bot import main as bm
+from checks.image_fixture import sample_png
 from models.event import EventOption
 
 
@@ -192,7 +193,6 @@ def test_upload_generated_png_returns_none_on_failure(monkeypatch):
 
     monkeypatch.setattr(database, "upload_image_to_supabase", lambda f, name: None)
     monkeypatch.setattr(database, "get_image_url", lambda n: None)
-    from checks.image_fixture import sample_png
     assert bm.upload_generated_png(sample_png(), 1, "tt") is None
 
 
@@ -216,6 +216,14 @@ def test_build_preview_png_falls_back_on_error():
 # ---------------------------------------------------------------------------
 # C3: render_flyer_set_for_project
 # ---------------------------------------------------------------------------
+@pytest.fixture
+def render_source(monkeypatch):
+    # Stub only the source read, alongside the renderer and network in these unit tests.
+    from services import project_previews
+    monkeypatch.setattr(project_previews, 'delivery_source', lambda _: ('fixture-revision', {}))
+    monkeypatch.setattr(project_previews, 'save', lambda *args, **kwargs: True)
+
+
 def _stub_generation(monkeypatch, results):
     """generation_service.render_flyer_png_for_project を差し替える。
 
@@ -229,7 +237,7 @@ def _stub_generation(monkeypatch, results):
         png, fails = results.get(variant, (None, []))
         if failures is not None:
             failures.extend(fails)
-        return png
+        return sample_png() if png else None
 
     monkeypatch.setattr(gs, "render_flyer_png_for_project", _fake)
 
@@ -240,7 +248,7 @@ def _stub_storage(monkeypatch):
     monkeypatch.setattr(bm, "build_preview_png", lambda png, max_edge=240: b"PREVIEW")
 
 
-def test_flyer_set_returns_two_images_and_merged_failures(monkeypatch):
+def test_flyer_set_returns_two_images_and_merged_failures(monkeypatch, render_source):
     _stub_generation(monkeypatch, {
         "grid": (b"GRIDPNG", [{"kind": "artist_photo", "name": "A", "url": "u", "reason": "fetch_failed"}]),
         "tt": (b"TTPNG", [{"kind": "flyer_bg", "name": None, "url": "b", "reason": "fetch_failed"}]),
@@ -255,7 +263,7 @@ def test_flyer_set_returns_two_images_and_merged_failures(monkeypatch):
     assert sorted(f["kind"] for f in failures) == ["artist_photo", "flyer_bg"], failures
 
 
-def test_flyer_set_skips_unavailable_variant(monkeypatch):
+def test_flyer_set_skips_unavailable_variant(monkeypatch, render_source):
     """★片方が生成不能(None)なら、その variant はスキップして残りを返す。"""
     _stub_generation(monkeypatch, {"grid": (b"GRIDPNG", []), "tt": (None, [])})
     _stub_storage(monkeypatch)
@@ -266,21 +274,21 @@ def test_flyer_set_skips_unavailable_variant(monkeypatch):
     assert failures == []
 
 
-def test_flyer_set_returns_empty_when_all_fail(monkeypatch):
+def test_flyer_set_returns_empty_when_all_fail(monkeypatch, render_source):
     _stub_generation(monkeypatch, {"grid": (None, []), "tt": (None, [])})
     _stub_storage(monkeypatch)
     msgs, _ = bm.render_flyer_set_for_project(39)
     assert msgs == []
 
 
-def test_flyer_set_survives_generation_exception(monkeypatch):
+def test_flyer_set_survives_generation_exception(monkeypatch, render_source):
     """生成が例外でも Webhook を落とさず、もう片方を返す。"""
     import services.generation_service as gs
 
     def _fake(pid, variant="grid", failures=None):
         if variant == "grid":
             raise RuntimeError("boom")
-        return b"TTPNG"
+        return sample_png()
 
     monkeypatch.setattr(gs, "render_flyer_png_for_project", _fake)
     _stub_storage(monkeypatch)
@@ -289,7 +297,7 @@ def test_flyer_set_survives_generation_exception(monkeypatch):
     assert msgs[0]["originalContentUrl"].endswith("_tt.png")
 
 
-def test_flyer_set_skips_when_upload_fails(monkeypatch):
+def test_flyer_set_skips_when_upload_fails(monkeypatch, render_source):
     _stub_generation(monkeypatch, {"grid": (b"G", []), "tt": (b"T", [])})
     monkeypatch.setattr(bm, "upload_generated_png", lambda *a, **k: None)
     msgs, _ = bm.render_flyer_set_for_project(39)

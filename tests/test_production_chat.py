@@ -192,16 +192,18 @@ def test_native_save_is_idempotent_even_after_a_later_edit(monkeypatch):
     database.TimetableProject.__table__.create(engine);database.TimetableRow.__table__.create(engine)
     sessions=sessionmaker(bind=engine,expire_on_commit=False)
     monkeypatch.setattr(database,'SessionLocal',sessions)
-    monkeypatch.setattr(project_previews,'prepare',lambda images:{'images':{},'originals':{}})
+    from checks.image_fixture import sample_png
+    monkeypatch.setattr(database, 'upload_image_to_supabase', lambda stream, key: key)
+    pair = dict(grid=sample_png(), tt=sample_png())
     draft,rows=sample();draft.id=None
     token='a'*32
-    first=line_production_save.persist(draft,rows,{},'',token)
-    assert line_production_save.persist(draft,rows,{},'',token)==first
+    first=line_production_save.persist(draft,rows,pair,'',token)
+    assert line_production_save.persist(draft,rows,pair,'',token)==first
     db=sessions();saved=project_repo.get_project(db,first);updated=project_repo.to_draft(saved)
     baseline=production_update.fingerprint(saved,timetable_repo.load_rows(db,first));db.close()
     updated.subtitle='later edit';updated.settings.pop('line_creation_token',None)
-    assert line_production_save.persist(updated,rows,{},baseline,'b'*32)==first
-    assert line_production_save.persist(draft,rows,{},'',token)==first
+    assert line_production_save.persist(updated,rows,pair,baseline,'b'*32)==first
+    assert line_production_save.persist(draft,rows,pair,'',token)==first
     db=sessions();assert db.query(database.TimetableProject).count()==1
     assert json.loads(db.query(database.TimetableProject).first().settings_json)['line_creation_token']==token
     db.close();engine.dispose()

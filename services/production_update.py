@@ -98,7 +98,7 @@ def persist_update(draft, rows, images, expected_revision):
     """Publish updated settings, rows and both originals in one transaction."""
     from database import SessionLocal, TimetableProject
     from repositories import project_repo, timetable_repo
-    from services.project_previews import prepare_for_settings, KEY as PREVIEW_KEY
+    from services.project_previews import prepare_for_settings, require_current, KEY as PREVIEW_KEY
     if draft.id is None or not expected_revision:
         raise ValueError('更新先と確認済みの版が必要です。')
     # Upload immutable originals before opening a DB transaction. Upload failure cannot overwrite.
@@ -115,6 +115,7 @@ def persist_update(draft, rows, images, expected_revision):
         flyer = json.loads(project.flyer_json or '{}')
         flyer[PREVIEW_KEY] = payload
         project.flyer_json = json.dumps(flyer, ensure_ascii=False)
+        require_current(payload, draft.settings, db=db)
         db.commit()
         return draft.id
     except Exception:

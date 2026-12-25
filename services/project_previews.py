@@ -47,16 +47,26 @@ def source_signature(settings):
         if path.startswith('artist_research/'):
             record = _object(settings.get(artist_automation.META, {})).get(name)
             evidence[name] = _digest(record)
-    return dict(photos=dict(photos), evidence=evidence, validator=web.VERSION if evidence else None)
+    signature = dict(photos=dict(photos), evidence=evidence, validator=web.VERSION if evidence else None)
+    if evidence:
+        # An old grant says nothing about which bytes the storage host sent.
+        # Re-render automatic previews created before the byte-verification gate.
+        signature['storage_check'] = 'sha256-v1'
+    return signature
 
 
-def sources_current(settings, signature):
+def sources_current(settings, signature, *, db=None):
     """Recheck automatic inputs at each publication boundary, never cache a grant."""
     try:
         settings = _object(settings)
         if signature != source_signature(settings):
             return False
-        return not signature['evidence'] or artist_automation.render_evidence_current(settings)
+        if not signature['evidence']:
+            return True
+        if db is not None:
+            from services.project_media import photos_current
+            return photos_current(signature['photos'], settings.get(artist_automation.META), db=db)
+        return artist_automation.render_evidence_current(settings)
     except Exception:
         _LOG.warning('Could not revalidate preview sources')
         return False
@@ -124,6 +134,17 @@ def _legacy(payload):
             and not {'provenance', 'checksum', 'png_sha256'}.intersection(payload))
 
 
+def _manual_history(settings):
+    """An empty record says nothing about how a v1 image was obtained."""
+    from services.project_media import _valid_path
+    photos = settings.get('artist_photos')
+    return (artist_automation.META not in settings and isinstance(photos, dict)
+            and bool(photos) and all(
+                isinstance(name, str) and name.strip() and _valid_path(path)
+                and not path.lower().startswith('artist_research/')
+                for name, path in photos.items()))
+
+
 def _authorized(value, settings, *, defer=False):
     """Return (payload, status) without modifying legacy files or their saved JSON."""
     try:
@@ -135,7 +156,7 @@ def _authorized(value, settings, *, defer=False):
             # A legacy filename alone says nothing about the photos it contains.
             # Only the gallery with an explicit, unambiguous manual record can use it.
             context = _object(settings)
-            if artist_automation.META in context or source_signature(context)['evidence']:
+            if not _manual_history(context):
                 return {}, 'held'
             return payload, 'manual'
         if not _intact(payload):
@@ -174,6 +195,16 @@ def decode(value, settings=None):
     return _decode(_authorized(value, settings)[0])
 
 
+class SourceChanged(OutputStorageError):
+    """Abandon the publication, including any URLs staged so far."""
+
+
+def require_current(payload, settings, *, db=None):
+    """Check again across I/O boundaries. A previously valid grant can expire."""
+    if not _intact(payload) or not sources_current(settings, payload.get('provenance'), db=db):
+        raise SourceChanged('アー写の利用条件または生成時の素材を確認できません。再生成してください。')
+
+
 def prepare(images, settings=None):
     """Upload immutable original PNGs only on explicit generation/save, never browse."""
     from database import upload_image_to_supabase
@@ -190,14 +221,15 @@ def prepare(images, settings=None):
     payload = snapshot(blobs, settings)
     if not payload or set(payload['images']) != set(blobs):
         raise OutputStorageError('プレビューを作成できません。再生成してください。')
-    if not sources_current({} if settings is None else settings, payload['provenance']):
-        raise OutputStorageError(_REGENERATE)
+    context = {} if settings is None else settings
     originals = {}
     for kind in ('grid', 'tt'):
+        require_current(payload, context)
         filename = f"project_outputs/{payload['png_sha256'][kind]}/{kind}.png"
         if not upload_image_to_supabase(io.BytesIO(blobs[kind]), filename):
             raise OutputStorageError('ダウンロード用画像の保管に失敗しました。再度保存してください。')
         originals[kind] = filename
+    require_current(payload, context)
     payload['originals'] = originals
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
@@ -213,7 +245,8 @@ def rendered_matches(images, settings, rendered):
         if not isinstance(rendered, dict):
             return False
         if _legacy(rendered):
-            return not signature['evidence']
+            # A v1 thumbnail cannot authenticate full-size bytes supplied later.
+            return False
         return (_intact(rendered) and rendered.get('provenance') == signature
                 and rendered.get('png_sha256') == {
                     k: hashlib.sha256(v if isinstance(v, bytes) else _png(v)).hexdigest()
@@ -265,10 +298,24 @@ def revision(project):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
 
 
-def save(project_id, images, expected_revision=None, *, settings=None):
+def delivery_source(project_id):
+    """Read project and rows together. Release the connection before HTTP."""
+    from database import SessionLocal
+    from repositories import project_repo, timetable_repo
+    from services.production_update import fingerprint
+    with SessionLocal() as db:
+        project = project_repo.get_project(db, project_id)
+        if project is None:
+            raise SourceChanged('対象の公演を確認できません。')
+        value = fingerprint(project, timetable_repo.load_rows(db, project_id))
+        return value, _object(project.settings_json or '{}')
+
+
+def save(project_id, images, expected_revision=None, *, settings=None, expected_source=None):
     """Atomically publish thumbnails + both stored originals after saved-project rendering."""
     from database import SessionLocal
-    from repositories import project_repo
+    from repositories import project_repo, timetable_repo
+    from services.production_update import fingerprint
     db = SessionLocal()
     try:
         project = project_repo.get_project(db, project_id)
@@ -277,6 +324,8 @@ def save(project_id, images, expected_revision=None, *, settings=None):
             raise ValueError(changed)
         if project is None:
             return False
+        if expected_source and fingerprint(project, timetable_repo.load_rows(db, project_id)) != expected_source:
+            raise SourceChanged(changed)
         raw = getattr(project, 'settings_json', None)
         try:
             saved = _object(raw if raw is not None else {})
@@ -292,9 +341,12 @@ def save(project_id, images, expected_revision=None, *, settings=None):
         if (getattr(project, 'settings_json', None) != raw
                 or expected_revision is not None and revision(project) != expected_revision):
             raise ValueError(changed)
+        if expected_source and fingerprint(project, timetable_repo.load_rows(db, project_id)) != expected_source:
+            raise SourceChanged(changed)
         data = json.loads(project.flyer_json or '{}')
         data[KEY] = payload
         project.flyer_json = json.dumps(data, ensure_ascii=False)
+        require_current(payload, saved, db=db)
         db.commit()
         return payload
     except Exception:

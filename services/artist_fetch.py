@@ -1,6 +1,5 @@
 """Coalesce work within one step. Never share results across authorization boundaries."""
 
-import hashlib
 import io
 import logging
 import time
@@ -12,6 +11,7 @@ from threading import BoundedSemaphore, Lock
 import urllib3
 
 from services import artist_web as web
+from services.project_media import automatic_photo_path
 
 
 LOG = logging.getLogger(__name__)
@@ -75,7 +75,7 @@ class Batch:
             with _photo_slots:
                 data = self._get('image', lambda: web.fetch(url, image=True))
                 raw = web.clean_photo(data)
-                path = "artist_research/" + hashlib.sha256(raw).hexdigest() + ".jpg"
+                path = automatic_photo_path(raw)
                 if stage:
                     self._once('upload', path, lambda: self._upload(raw, path))
                 return path
