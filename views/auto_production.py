@@ -245,7 +245,7 @@ def render():
         package=state.get('package')
         if not package:return
         from services.image_quality import current_pair
-        if not current_pair(package['draft'], package['images']):
+        if not current_pair(package['draft'], package['images'], package):
             st.warning('アー写と出力画像を確認して、プレビューを再生成してください。')
             return
         st.subheader('③ 完成プレビュー')

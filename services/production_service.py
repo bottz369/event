@@ -185,7 +185,7 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     from utils.flyer_helpers import format_event_date
     from services.image_studio import open_image,png
     from utils.text_generator import build_event_summary_text
-    project=deepcopy(draft)
+    project, rows = deepcopy((draft, rows))
     if template is not None:
         from services.production_templates import apply
         project=apply(project,rows,template)
@@ -352,10 +352,11 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
         text+='\n\n■各部の時間\n'+'\n'.join(f'{p["name"]} OPEN {p["open_time"]} / START {p["start_time"]}' for p in cfg['parts'])
     if cfg.get('free_viewing'):
         text+='\n\n■観覧無料\n'+cfg.get('free_text','')+'\n'+cfg.get('free_notices','')
-    from services.project_previews import KEY as PREVIEW_KEY, snapshot
+    from services.project_previews import KEY as PREVIEW_KEY, snapshot, artwork_source
     from services.project_media import record_storage_issues
     record_storage_issues(project.settings, failures)
-    preview = snapshot(results, project.settings)
+    preview = snapshot(results, project.settings, draft=project, rows=rows,
+                       artwork=artwork_source(background, logo_data))
     if preview: project.flyer_settings[PREVIEW_KEY] = preview
     return dict(draft=project,rows=deepcopy(rows),images=results,background=background,logo=logo_data,
                 text=text,failures=failures,metadata=metadata,layout_reports=layout_reports,asset_ids={})
@@ -367,13 +368,14 @@ def persist_new_project(draft,rows,images=None):
     from repositories import project_repo,timetable_repo
     from services.project_previews import OutputStorageError
     if draft.id is not None: raise ValueError('新規プロジェクト専用です。既存データは上書きしません。')
-    draft=deepcopy(draft)
+    if images is not None:
+        from services.project_previews import KEY as PREVIEW_KEY, prepare_reviewed
+        draft, rows, payload = prepare_reviewed(draft, rows, images)
+        draft.flyer_settings[PREVIEW_KEY] = payload
+    else:
+        draft, rows = deepcopy((draft, rows))
     draft.settings['comingsoon_rows'] = [dict(index=i, artist=r.artist_name)
                                         for i, r in enumerate(rows) if r.is_comingsoon and not r.is_special_row]
-    if images is not None:
-        from services.project_previews import KEY as PREVIEW_KEY, prepare_for_settings
-        draft.flyer_settings[PREVIEW_KEY] = prepare_for_settings(
-            images, draft.settings, draft.flyer_settings.get(PREVIEW_KEY))
     db=SessionLocal()
     try:
         project=project_repo.stage_new_draft(db,draft)

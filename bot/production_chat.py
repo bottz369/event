@@ -13,7 +13,11 @@ import uuid
 
 from bot import auto_production as transport
 from services import line_production_store as store
-from services.artist_evidence import VERSION as IMAGE_VALIDATOR
+from services.artist_evidence import VERSION as EVIDENCE_VERSION
+
+# Earlier local drafts have no authenticated input stamp. Require a fresh
+# render once without invalidating the artist records in saved projects.
+IMAGE_VALIDATOR = f'{EVIDENCE_VERSION}:render-v1'
 
 LOCK = threading.RLock()
 WORK = threading.Lock()
@@ -75,7 +79,7 @@ def _new():
 def _images_current(state):
     from services.image_quality import current_pair
     return (state.get('render_ready') and state.get('image_validator')==IMAGE_VALIDATOR and state.get('current')
-            and current_pair(state['current']['draft'], state.get('images')))
+            and current_pair(state['current']['draft'], state.get('images'), state['current']))
 
 
 def _status(state):
@@ -131,17 +135,20 @@ def _status(state):
         suffix = variant + '_' + state['token'] + '_' + str(state['revision'])
         names[variant] = ('chat_' + suffix, 'chat_preview_' + suffix)
 
+    reviewed = project_previews.package_source(current)
+
     def current_version():
         if (state.get('current') is not current or not state.get('render_ready')
                 or revision != (state['token'], state['revision'], state['project_id'], state.get('baseline'))
                 or state.get('image_validator') != IMAGE_VALIDATOR
+                or current['draft'] is not draft or project_previews.package_source(current) != reviewed
                 or not project_previews.rendered_matches(state['images'], draft.settings,
                                                          draft.flyer_settings.get(project_previews.KEY))
                 or not project_previews.sources_current(draft.settings, signature)):
             return False
         if state['project_id'] and state.get('baseline'):
             production_update.ensure_current(state['project_id'], state['baseline'])
-        return True
+        return project_previews.package_source(current) == reviewed
 
     try:
         images = image_delivery.stage(transport._transport(), state['images'], state['project_id'] or 0,

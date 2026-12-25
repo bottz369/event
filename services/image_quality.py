@@ -24,7 +24,7 @@ def validate_output(image):
         raise ValueError("生成画像が単色または透明です。再生成してください。")
 
 
-def current_pair(draft, images):
+def current_pair(draft, images, package=None):
     """Check the entire reviewed pair before uploading either original or thumbnail."""
     from services import artist_automation, project_previews
 
@@ -34,6 +34,11 @@ def current_pair(draft, images):
         for blob in images.values():
             validate_output(blob)
         stamp = draft.flyer_settings.get(project_previews.KEY)
+        if package is not None:
+            project_previews.require_render_source(draft, package.get('rows', []))
+            if isinstance(stamp, dict) and 'artwork' in stamp:
+                if stamp['artwork'] != project_previews.artwork_source(package.get('background'), package.get('logo')):
+                    return False
         return (project_previews.rendered_matches(images, draft.settings, stamp)
                 and artist_automation.render_evidence_current(draft.settings))
     except (ValueError, OSError, AttributeError, TypeError, Image.DecompressionBombError):

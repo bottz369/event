@@ -201,6 +201,10 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
                 # A later read can invalidate an earlier original or thumbnail.
                 # Verify the whole outgoing generation again before release.
                 readback(reverse=True)
+                check_local()
+                # Confirm the exact outgoing original/thumbnail generation
+                # after the cross-check, then revalidate rights and revision.
+                readback()
             check_live()
             return ticket is None or ticket.current()
 

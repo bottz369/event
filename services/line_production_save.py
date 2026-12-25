@@ -27,11 +27,11 @@ def persist(draft, rows, images, expected_revision, token):
     from database import SessionLocal, TimetableProject
     from repositories import project_repo, timetable_repo
     from services.production_update import fingerprint, ProjectChanged
-    from services.project_previews import bind_project, prepare_for_settings, KEY, require_current
+    from services.project_previews import bind_project, prepare_reviewed, KEY, require_current
     from sqlalchemy import text
     if not token or len(token) != 32:
         raise ValueError('保存要求の識別子が不正です。')
-    payload = prepare_for_settings(images, draft.settings, draft.flyer_settings.get(KEY))
+    draft, rows, payload = prepare_reviewed(draft, rows, images)
     db = SessionLocal()
     try:
         # Serializes a repeated save after a network timeout/redeployment, across processes.

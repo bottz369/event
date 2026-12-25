@@ -105,7 +105,51 @@ def _png(source):
     return out.getvalue()
 
 
-def snapshot(images, settings=None):
+def render_source(draft, rows):
+    """Inputs of one reviewed pair, independent of final DB and asset allocation."""
+    from dataclasses import asdict, is_dataclass
+    data = asdict(draft) if is_dataclass(draft) else dict(vars(draft))
+    # Upload assigns asset IDs after review. The session binds the actual
+    # artwork while staging, and the saved fingerprint includes the IDs.
+    data['flyer_settings'] = {k: v for k, v in data.get('flyer_settings', {}).items()
+                              if k not in (KEY, 'bg_id', 'logo_id')}
+    ordered = [asdict(r) if is_dataclass(r) else r for r in rows]
+    raw = json.dumps([data, ordered], ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def artwork_source(background, logo):
+    return [hashlib.sha256(blob).hexdigest() if blob else None for blob in (background, logo)]
+
+
+def package_source(package):
+    """Freeze the live draft even for a legacy preview with no render stamp."""
+    draft = package['draft']
+    return (render_source(draft, package.get('rows', [])),
+            *(draft.flyer_settings.get(k) for k in ('bg_id', 'logo_id')),
+            *artwork_source(package.get('background'), package.get('logo')))
+
+
+def require_render_source(draft, rows):
+    stamp = draft.flyer_settings.get(KEY)
+    if isinstance(stamp, dict) and 'render_source' in stamp:
+        if not _intact(stamp) or stamp['render_source'] != render_source(draft, rows):
+            raise OutputStorageError('描画後に公演内容が変わりました。画像を再生成してください。')
+
+
+def prepare_reviewed(draft, rows, images):
+    """Publish a frozen copy only if the review still holds across storage I/O."""
+    from copy import deepcopy
+    frozen, ordered = deepcopy((draft, rows))
+    require_render_source(frozen, ordered)
+    payload = prepare_for_settings(images, frozen.settings, frozen.flyer_settings.get(KEY))
+    if (render_source(draft, rows) != render_source(frozen, ordered)
+            or draft.flyer_settings != frozen.flyer_settings):
+        raise OutputStorageError('保存中に公演内容が変わりました。画像を再生成してください。')
+    return frozen, ordered, payload
+
+
+def snapshot(images, settings=None, *, draft=None, rows=None, artwork=None):
     result = {}
     hashes = {}
     for kind in ('grid', 'tt'):
@@ -121,6 +165,10 @@ def snapshot(images, settings=None):
     payload = dict(version=_VERSION, generated_at=datetime.now(timezone.utc).isoformat(),
                    images=result, png_sha256=hashes,
                    provenance=source_signature({} if settings is None else settings))
+    if draft is not None:
+        payload['render_source'] = render_source(draft, rows)
+        if artwork is not None:
+            payload['artwork'] = artwork
     payload['checksum'] = _digest(payload)
     return payload
 
@@ -359,16 +407,19 @@ def _checked_links(payload, project_id, settings, images):
             return {}
         verified.append((path, url, match[1]))
         links[kind] = url + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
+    # Validate both roles around the DB generation check. Public objects
+    # cannot be locked, so bracket that check with independent full reads.
+    def matches(items):
+        return all(hashlib.sha256(read_back(path, url)).hexdigest() == expected
+                   for path, url, expected in items)
+
+    if not matches(reversed(verified)) or not _still_saved(payload, project_id, settings):
+        return {}
+    if not matches(verified):
+        return {}
     if not legacy and payload['provenance']['evidence']:
-        # The rights may have changed while either object was in flight.
         from services.project_media import photos_current
         if not photos_current(payload['provenance']['photos'], _object(settings).get(artist_automation.META)):
-            return {}
-    # A storage object can disappear or change while we read its partner
-    # or revalidate licensing. Recheck the pair in reverse order, then
-    # compare the DB source after all storage requests have finished.
-    for path, url, expected in reversed(verified):
-        if hashlib.sha256(read_back(path, url)).hexdigest() != expected:
             return {}
     return links if _still_saved(payload, project_id, settings) else {}
 

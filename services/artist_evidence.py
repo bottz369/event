@@ -34,7 +34,8 @@ SCOPES = {'figure','section','article','li','td','dd','div','header','footer','a
 BLOCKS = SCOPES | HEADINGS | {'p','body','figcaption','dt','blockquote','tr','th','address','pre'}
 PAGE_WIDE = r'(?:本|当|この)ページ(?:の|内の|に掲載された)'
 GLOBAL_TERMS = (r'(?:all|any|every)(?:photos?|images?|pictures?|materials?)|全(?:ての)?(?:素材|写真|画像)|(?:写真|画像|素材|アー写)の?(?:利用|使用|掲載)(?:規約|条件)|'
-                r'(?:本|当|この)(?:ウェブ|web)?サイト(?:内)?(?:の|に|で)|'+PAGE_WIDE)
+                r'(?:本|当|この)(?:ウェブ|web)?サイト(?:内)?(?:の|に|で)|'
+                r'(?:本|当|この)ページ(?:内|上)?(?:に|で)?掲載|(?:on|throughout)(?:this|the)page|'+PAGE_WIDE)
 PHOTO_REF = re.compile(r'(?:アー写|写真|画像)[:#_-]?([a-z]|[0-9]{1,3})(?![a-z0-9])')
 REFERS_TO_GRANT = re.compile(
     r'(?:上記|下記|先|以前|前述|上述|先述|これまで|先般|当該|この|本)の?(?:使用|利用|掲載)?'
@@ -514,13 +515,46 @@ class EvidencePage(HTMLParser):
             # A material identifier belongs to its own figure, not to all
             # photos of this artist. Unqualified prohibitions still apply.
             return owner.tag == 'figure' and bool(PHOTO_REF.match(clause))
-        if re.search(r'お知らせ|告知|アイコン|icon|news|notice|banner|バナー', subject[1]):
+        # A label such as "Updates press photo" is not evidence of another
+        # artist. Require a separate, explicit subject or a narrowly local
+        # instruction in a dedicated material card, never a general ban.
+        if (re.search(r'更新|お知らせ|告知|アイコン|icon|news|notice|banner|update|バナー', subject[1])
+                or re.fullmatch(r'(?:公式|最新|現在|この|掲載|配布用|集合|グループ|アーティスト)+', subject[1])):
             return False
-        if re.fullmatch(r'(?:公式|最新|現在|この|掲載|配布用|集合|グループ|アーティスト)+', subject[1]):
+        named = re.match(re.escape(subject[1]) + r'(?:の|は|:)', clause)
+        if named:
+            return True
+        if owner.tag not in ('figure', 'div') or not re.search(r'[\s:・_/-]'+PHOTO+r'$', raw_label.strip(), re.I):
             return False
-        # A separated name or an explicit reference to it is needed. Merely
-        # ending a description with "photo" cannot establish a second artist.
-        return subject[1] in clause or bool(re.search(r'[\s:・_/-]'+PHOTO+r'$', raw_label.strip(), re.I))
+        if owner.tag == 'figure' and re.match(r'この(?:写真|画像|許可|許諾)(?:の|は|を)', clause):
+            return True
+        return bool(re.fullmatch(r'(?:利用には(?:書面|同意)が必要です|要申請|要相談|要連絡)', clause))
+
+    def _attribute_restriction(self, parents):
+        """Alt text and accessibility labels may veto, but never establish a grant."""
+        for node in self.nodes:
+            if not any(attr in node.attrs for attr in ('alt', 'title', 'aria-label')):
+                continue
+            if not self.visible(node) or any(n.tag == 'head' for n in self.ancestors(node)):
+                continue
+            owner = next((n for n in self.ancestors(node) if n in self._assets), None)
+            headings = ''.join(key(self.raw(h)) for h in node.headings)
+            for attr in ('alt', 'title', 'aria-label'):
+                for clause in _clauses(key(node.attrs.get(attr))):
+                    if (not restricted(clause) or _unrelated_notice(clause)
+                            or PERMISSION.fullmatch(clause.replace('、', ''))):
+                        continue
+                    # A bare English image label describes a subject, not a term.
+                    if (_rights_axes(clause) == {'asset'} and not TERMS_TOPIC.search(clause)
+                            and not any(r.search(clause) for r in (LIMIT, REVOCATION, REFUSAL))):
+                        continue
+                    if _other_only(clause) and not _exclusive_material(clause) and not REFERS_TO_GRANT.search(clause):
+                        continue
+                    if (owner not in parents and not re.search(GLOBAL_TERMS, headings + clause)
+                            and self._separate_material(owner, headings, clause)):
+                        continue
+                    return True
+        return False
 
     def _photo_statements(self, image, parents):
         """Resolve scope before interpreting text. A footer logo cannot own site terms."""
@@ -574,8 +608,7 @@ class EvidencePage(HTMLParser):
         the declared act and material. Only an independent caption can bind an ID.
         """
         parents = set(self.ancestors(image))
-        if any(restricted(n.attrs[attr]) for n in parents
-               for attr in ('aria-label', 'title') if n.attrs.get(attr)):
+        if self._attribute_restriction(parents):
             return RIGHTS_HOLD
         # A grant is a positive, scoped assertion, not a switch. Every
         # unresolved dimension blocks it regardless of paragraph order.
@@ -722,6 +755,8 @@ def _other_only(text):
 def _exclusive_material(text):
     # A limitation *to* a logo or an exemption *for* a logo both affect
     # other materials. Only a statement about the logo alone is independent.
+    if re.fullmatch(r'(?:この|本)?ロゴ(?:だけ|のみ)(?:は|に限り|については)(?:事前)?(?:申請|連絡|相談|承諾)が必要(?:です)?', text):
+        return False
     return bool(re.search(
         OTHER + r'(?:だけ|のみ|に限|以外|を除|は除)|'
         r'(?:対象|範囲|(?:使え|許可|許諾|認め|利用|使用).{0,16}の)(?:とするの)?(?:は|:).{0,140}' + OTHER, text))

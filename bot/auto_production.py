@@ -134,7 +134,7 @@ def _review(s):
 
 def _preview_messages(s):
     from services.image_quality import current_pair
-    if not current_pair(s.package['draft'], s.package['images']):
+    if not current_pair(s.package['draft'], s.package['images'], s.package):
         s.stage='review'
         return [_controls(s,'アー写の最新確認が必要です。「確認して生成」で画像を作り直してください。', [('確認して生成','preview')])]
     from bot import image_delivery
@@ -148,15 +148,18 @@ def _preview_messages(s):
         name = f'ai_{s.token}_{revision}_{variant}'
         names[variant] = (name, name + '_preview')
 
+    reviewed = project_previews.package_source(package)
+
     def current_version():
         if (s.revision != revision or s.package is not package
+                or package['draft'] is not draft or project_previews.package_source(package) != reviewed
                 or not project_previews.rendered_matches(package['images'], draft.settings,
                                                          draft.flyer_settings.get(project_previews.KEY))
                 or not project_previews.sources_current(draft.settings, signature)):
             return False
         if s.target_id:
             production_update.ensure_current(s.target_id, s.baseline['revision'])
-        return True
+        return project_previews.package_source(package) == reviewed
 
     try:
         if draft.settings.get('production_timetable_pending'):
@@ -325,7 +328,7 @@ def _save(s):
     if s.project_id or s.uncertain:raise ValueError('保存済み、または保存結果の確認待ちです。アプリの一覧を確認してください。')
     package=s.package
     from services.image_quality import current_pair
-    if not current_pair(package['draft'], package['images']):
+    if not current_pair(package['draft'], package['images'], package):
         s.stage='review'
         raise ValueError('アー写の最新確認が必要です。「確認して生成」で画像を作り直してから保存してください。')
     if s.target_id:
