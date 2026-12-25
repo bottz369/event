@@ -13,6 +13,7 @@ import uuid
 
 from bot import auto_production as transport
 from services import line_production_store as store
+from services.artist_evidence import VERSION as IMAGE_VALIDATOR
 
 LOCK = threading.RLock()
 WORK = threading.Lock()
@@ -68,7 +69,13 @@ def _new():
     return dict(token=uuid.uuid4().hex[:16], revision=0, busy=False, interrupted=False, uncertain=False,
                 seen=[], overview='', document='', result=None, current=None, baseline='', project_id=None,
                 images={}, history=[], redo=[], recent=[], pending=[], bg_cache={}, save_token='', questions=[],render_ready=False,
-                inbox=[],incoming_photos={})
+                inbox=[],incoming_photos={},image_validator=IMAGE_VALIDATOR)
+
+
+def _images_current(state):
+    from services import artist_automation
+    return (state.get('image_validator')==IMAGE_VALIDATOR and state.get('current')
+            and artist_automation.render_evidence_current(state['current']['draft'].settings))
 
 
 def _status(state):
@@ -100,6 +107,8 @@ def _status(state):
     if not current:
         return [_text('フライヤーの会話制作を開始しました。\n公演概要を送ってください。タイムテーブルはPDF・Excel(.xlsx)・CSV・テキストで後から追加できます。\n「背景はクリスマスで生成して」「案件 #54」のように依頼できます。写真はグループ名を添えて送ってください。\nAI解析・背景生成にはAPI料金が発生します。下書きはクラウドで30日間保持します。')]
     draft = current['draft']
+    if state.get('images') and not _images_current(state):
+        return [_controls(state,'保存済みプレビューのアー写を最新の基準で再確認する必要があります。「再開」で画像を作り直してください。既存案件は変更していません。')]
     label = f"案件 #{state['project_id']}" if state['project_id'] else '新規案件（未保存）'
     text = f"{label}：{draft.title} {draft.subtitle}\n会場：{draft.venue_name}\n" + ('変更を保存しました。続けて修正を依頼できます。' if state.get('saved') else '下書きです。画像を確認して「保存」すると反映します。')
     if draft.settings.get('production_timetable_pending'):
@@ -145,6 +154,7 @@ def _render(state):
     state['current']['anchors']=package['metadata'].get('grid')
     state['images'] = package['images']
     state['render_ready'] = True
+    state['image_validator'] = IMAGE_VALIDATOR
     state['warnings'] = [f"素材を確認してください：{f.get('name') or f.get('kind')}" for f in package['failures']]
 
 
@@ -213,7 +223,7 @@ def _build(state):
     else:
         draft.settings.setdefault('artist_photos',{}).update(state.get('incoming_photos',{}))
         from services import artist_automation
-        artist_automation.attach(result['event'], draft)
+        artist_automation.attach(result['event'], draft, _overview(state))
         template = artist_automation.template_for(result['event'], template_service.list_templates())
         from services import asset_service
         bg = asset_service.read_image_asset(template['bg_id']) if template and template.get('bg_id') else None
@@ -228,6 +238,7 @@ def _build(state):
         state['current']['anchors']=package['metadata'].get('grid')
         state['images'] = package['images']
         state['render_ready'] = True
+        state['image_validator'] = IMAGE_VALIDATOR
     state['result'] = None
     state['saved'] = False
 
@@ -361,6 +372,8 @@ def _save(state, user, config):
     from services import asset_service, line_production_save, production_update
     if not state['current'] or not state['images'] or not state.get('render_ready') or state['pending'] or state['questions'] or state.get('inbox'):
         raise ValueError('修正・画像の確認を終えてから保存してください。')
+    if not _images_current(state):
+        raise ValueError('アー写の最新確認が必要です。「再開」で画像を作り直してから保存してください。')
     current = state['current']
     for kind, key in (('background','bg_id'), ('logo','logo_id')):
         if current.get(kind) and not current['draft'].flyer_settings.get(key):
@@ -405,7 +418,7 @@ def _run(user, config, state, action, payload):
             targets,_ = list_recent_events(limit=10,page=0)
             state['notice'] = '編集する案件を「案件 #番号」で選んでください。\n'+'\n'.join(
                 f'#{t.project_id} {t.event_date} {t.title}' for t in targets)
-        elif action == 'resume' and state['current'] and not state.get('render_ready') and not state['pending']:
+        elif action == 'resume' and state['current'] and (not state.get('render_ready') or not _images_current(state)) and not state['pending']:
             _render(state)
         elif action == 'edit':
             _edit(state, payload, user, config)

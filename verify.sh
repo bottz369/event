@@ -18,7 +18,7 @@ fi
 python3 -m pytest tests/test_production_chat.py tests/test_production_chat_render.py -q --disable-warnings
 if [ -n "${BOT_TEST_PYTHON:-}" ]; then
   "$BOT_TEST_PYTHON" -m pytest tests/test_bot_production_chat.py -q --disable-warnings
-  "$BOT_TEST_PYTHON" -m pytest checks/test_artist_automation.py -q --disable-warnings
+  "$BOT_TEST_PYTHON" -m pytest checks/test_artist_automation.py checks/test_artist_evidence.py -q --disable-warnings
 fi
 python3 -m pytest tests/test_timetable_stage_events.py -q --disable-warnings
 python3 -m pytest tests/test_timetable_venues.py -q --disable-warnings

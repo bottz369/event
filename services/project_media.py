@@ -11,6 +11,11 @@ def resolve(name, fallback=None):
     from models.artist import ArtistView
     path = PHOTOS.get().get(name)
     if not path:
+        # Legacy automatic rows remain untouched in the catalogue, but do not
+        # become a bypass around the current primary-source checks at render time.
+        if fallback is not None and str(fallback.image_filename or '').startswith('artist_research/'):
+            from dataclasses import replace
+            return replace(fallback,image_filename=None)
         return fallback
     if not isinstance(path, str) or not re.fullmatch(r'[\w./ -]{1,500}\.(?:png|jpg|jpeg|webp)', path, re.I) or '..' in path or path.startswith('/'):
         raise ValueError('アー写の保管場所が不正です。')
@@ -22,8 +27,11 @@ def resolve(name, fallback=None):
 
 
 @contextmanager
-def context(photos):
-    token = PHOTOS.set(photos or {})
+def context(photos, research=None):
+    from services import artist_automation
+    trusted = {(n,p) for n,p in PHOTOS.get().items() if isinstance(p,str)}
+    checked = artist_automation.checked_photos(photos,research,trusted)
+    token = PHOTOS.set(checked)
     try:
         yield
     finally:
@@ -33,8 +41,14 @@ def context(photos):
 def draft_render(function):
     @wraps(function)
     def render(draft, *args, **kwargs):
-        with context(draft.settings.get('artist_photos')):
-            return function(draft, *args, **kwargs)
+        with context(draft.settings.get('artist_photos'),draft.settings.get('artist_research_v1')):
+            # The returned production package must describe the images actually
+            # rendered, rather than retaining a rejected automatic override.
+            from copy import deepcopy
+            safe=deepcopy(draft)
+            if 'artist_photos' in safe.settings:
+                safe.settings['artist_photos']=dict(PHOTOS.get())
+            return function(safe, *args, **kwargs)
     return render
 
 

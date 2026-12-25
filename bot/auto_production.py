@@ -131,6 +131,10 @@ def _review(s):
 
 
 def _preview_messages(s):
+    from services import artist_automation
+    if not artist_automation.render_evidence_current(s.package['draft'].settings):
+        s.stage='review'
+        return [_controls(s,'アー写の最新確認が必要です。「確認して生成」で画像を作り直してください。', [('確認して生成','preview')])]
     main=_transport();messages=[]
     for variant,data in s.package['images'].items():
         name='ai_'+s.token+'_'+str(s.revision)+'_'+variant
@@ -273,7 +277,7 @@ def _render(s):
     elif s.logo_tint!='元の色':logo=image_studio.recolor(logo,image_studio.PALETTES[s.logo_tint])
     if not s.target_id:
         from services import artist_automation
-        artist_automation.attach(s.result['event'],draft)
+        artist_automation.attach(s.result['event'],draft,s.overview+'\n'+s.correction)
     s.package=production.render_package(draft,rows,bg,logo,template=template)
     s.package['asset_ids'].update(reused)
     s.stage='preview'
@@ -283,6 +287,10 @@ def _save(s):
     from services import production_service as production,asset_service
     if s.project_id or s.uncertain:raise ValueError('保存済み、または保存結果の確認待ちです。アプリの一覧を確認してください。')
     package=s.package
+    from services import artist_automation
+    if not artist_automation.render_evidence_current(package['draft'].settings):
+        s.stage='review'
+        raise ValueError('アー写の最新確認が必要です。「確認して生成」で画像を作り直してから保存してください。')
     if s.target_id:
         from services import production_update
         if package['draft'].id!=s.target_id:raise ValueError('更新先が一致しません。プロジェクトを選び直してください。')

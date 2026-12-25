@@ -214,7 +214,8 @@ def test_no_registration_if_modified(monkeypatch, database_mock):
     settings = {}
     auto.prepare(event, [NAME], settings)
     settings["artist_photos"][NAME] = "manual.jpg"
-    assert not auto.finish(settings, [NAME])
+    report=auto.finish(settings, [NAME])
+    assert '手動素材　1組' in report and '確認保留　0組' in report
     assert not auto.finish(settings, [])
     with database_mock.SessionLocal() as session:
         assert not session.query(database_mock.Artist).count()

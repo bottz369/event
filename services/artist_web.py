@@ -8,15 +8,15 @@ import re
 import socket
 import ssl
 import time
-import unicodedata
-from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import requests
 import urllib3
 from PIL import Image, ImageOps
 
 from services.production_intake import TEXT_MODEL, S, _arr, _obj
+from services.artist_evidence import (EvidencePage, compact, key, VERSION,
+    IDENTITY_HOLD, AMBIGUOUS_HOLD, PHOTO_HOLD, RIGHTS_HOLD)
 
 SCHEMA = _obj(
     {
@@ -47,8 +47,19 @@ For a current official group publicity photograph find a public press page with 
 a direct current group image URL and an explicit statement allowing event promotion.
 Supply the exact Japanese permission quote and a same-host image with alt or title stating the artist and アー写 or 集合 or 宣材写真. No fan images, logos, solo shots, social
 avatars, watermarks, ticket sites, old or ambiguous photos. No invented links.
+Exact artist identity is required: a prefix, suffix, sibling/sub-unit, former act,
+individual member or homonymous unrelated group is not a match. Do not strip symbols
+or numbers. Aliases must be explicitly confirmed on the primary official page.
+Permission must cover this specific current group publicity photo, not a logo,
+album cover, live photograph or another act's assets. Conditional, expired,
+credit-required, no-edit/no-crop or ambiguous rights must be held for review.
 Use empty strings for missing values. Return source URLs exactly as consulted."""
 MAX_IMAGE = 8 * 1024 * 1024
+
+
+class SearchResults(dict):
+    """Tool-attested URLs, separate from anything supplied in model JSON."""
+    sources = ()
 
 
 def discover(names):
@@ -102,7 +113,8 @@ def discover(names):
                         if a.get("type") == "url_citation"
                     )
     rows = json.loads("".join(parts))["artists"]
-    found = {}
+    found = SearchResults()
+    found.sources = tuple(sorted(links))
     for name in names:
         hits = [x for x in rows if x["name"] == name]
         if len(hits) != 1 or hits[0]["ambiguous"]:
@@ -186,59 +198,16 @@ def fetch(url, image=False):
             resp.close()
 
 
-class Page(HTMLParser):
+class Page(EvidencePage):
     def __init__(self, url):
-        super().__init__()
-        self.url, self.hidden, self.words, self.links = url, 0, [], {}
-        self.in_title = False
-        self.title = ""
-        self.feed(fetch(url).decode("utf-8"))
-        self.close()
-        self.text = compact(" ".join(self.words))
-
-    def handle_starttag(self, tag, attrs):
-        if tag in ("script", "style", "noscript", "template"):
-            self.hidden += 1
-        if tag == "title" and not self.hidden:
-            self.in_title = True
-        if not self.hidden and tag in ("img", "a"):
-            a = dict(attrs)
-            href = a.get("src" if tag == "img" else "href")
-            if href:
-                self.links[urljoin(self.url, href)] = compact(
-                    (a.get("alt") or "") + (a.get("title") or "")
-                )
-
-    def handle_endtag(self, tag):
-        if tag == "title":
-            self.in_title = False
-        if tag in ("script", "style", "noscript", "template"):
-            self.hidden = max(0, self.hidden - 1)
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.words.append(data)
-            if self.in_title:
-                self.title += compact(data)
-
-    def identifies(self, name):
-        title = self.title.casefold()
-        return (
-            compact(name).casefold() in title
-            and re.search(r"公式|official|オフィシャル", title)
-            and not re.search(r"非公式|非オフィシャル|unofficial|まとめ|wiki|ファンサイト", title)
-        )
-
-
-def compact(text):
-    return re.sub(r"\s+", "", unicodedata.normalize('NFKC',text))
+        super().__init__(url, fetch(url).decode('utf-8'))
 
 
 def category(row, page):
     quote = compact(row["category_quote"])
     if not page.identifies(row["name"]):
         return None
-    if not quote or len(quote) > 200 or quote not in page.text or compact(row["name"]) not in quote:
+    if not quote or len(quote) > 200 or key(quote) not in key(page.text) or not page.category_context(row['name'],quote):
         return None
     if re.search("男女混合|男女混成|男女ユニット|男女グループ", quote):
         return None
@@ -254,40 +223,9 @@ def category(row, page):
 
 
 def verified_photo(row, page):
-    url = row["photo_url"]
-    name = compact(row["name"])
-    if (
-        not name
-        or not page.identifies(name)
-        or name not in page.text
-        or url not in page.links
-        or _url(page.url).hostname != _url(url).hostname
-    ):
-        return None
-    # Tie the specific file to this act, not a sponsor logo on the same page.
-    label = page.links[url]
-    if name not in label or not re.search(
-        "集合|グループ写真|アー写|宣材写真|アーティスト写真", label
-    ):
-        return None
-    if re.search("ロゴ|ソロ|個人|旧体制|過去|卒業", label):
-        return None
-    grant = compact(row["permission_quote"])
-    if (
-        not grant
-        or len(grant) > 250
-        or grant not in page.text
-        or not re.search(
-            r"(公演|イベント|告知|広報|宣伝|販促).{0,32}(利用可|使用可|利用いただけ|使用いただけ|ご自由にお使い)",
-            grant,
-        )
-        or re.search(
-            r"禁止|要許諾|要申請|要連絡|不可|限り|限定|クレジット|非営利|利用可能か|使用可能か|許可を|許諾を|承認後|申請後|場合のみ|利用できません|使用できません|可能では|無断|事前許可|許可が必要|許諾が必要",
-            page.text,
-        )
-    ):
-        return None
-    return url
+    url = row.get('photo_url','')
+    _url(url)
+    return url if not page.image_reason(row['name'],url,row.get('permission_quote','')) else None
 
 
 def clean_photo(data):

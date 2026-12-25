@@ -49,7 +49,7 @@ def result():
 
 
 def package():
-    return dict(images={'grid':b'grid','tt':b'tt'},draft=SimpleNamespace(title='Test',flyer_settings={}),
+    return dict(images={'grid':b'grid','tt':b'tt'},draft=SimpleNamespace(title='Test',flyer_settings={},settings={}),
                 rows=['row'],background=b'bg',logo=b'logo',asset_ids={},failures=[])
 
 
