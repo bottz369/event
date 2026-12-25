@@ -651,9 +651,13 @@ class EvidencePage(HTMLParser):
                     labels.add(label[1])
                 continue
 
+            # Additional affirmative wording needs an explicit object and
+            # purpose. It cannot extend a grant to a neighbouring asset.
             permission = PERMISSION.fullmatch(clause.replace('、', ''))
-            if permission:
-                if not self._permission_applies(name, image, block, permission):
+            direct = DIRECT_GRANT.fullmatch(clause) if not permission else None
+            if permission or direct:
+                objects = permission.groups() if permission else (direct[1], None)
+                if not self._permission_applies(name, image, block, objects):
                     return RIGHTS_HOLD
                 grant_found |= clause in grant and grant in block.text
                 continue
@@ -715,8 +719,8 @@ class EvidencePage(HTMLParser):
             return self._material_matches(name, subject[1], image, block)
         return None
 
-    def _permission_applies(self, name, image, block, match):
-        subject, target = match.groups()
+    def _permission_applies(self, name, image, block, objects):
+        subject, target = objects
         if subject and target:
             return False
         material = subject or target or ''
@@ -756,6 +760,10 @@ class EvidencePage(HTMLParser):
 
 
 PERMISSION = re.compile(r'(?:(.{1,140}?)(?:は|を|:|について))?'+PURPOSE+r'(?:(.{1,140}?)を)?'+ALLOW)
+DIRECT_GRANT = re.compile(
+    r'([^、。;]{1,140}?)(?:は|を|の(?=(?:イベント|公演)(?:の)?告知への))'
+    r'(?:イベント|公演)(?:の)?告知(?:に|用に|への)'
+    r'(?:使えます|(?:ご)?自由にお使いください|(?:使用|利用)(?:を許可します|して構いません))')
 PROFILE_DESCRIPTION = re.compile(
     r'(?:は|とは|:)(?:女性|女子|ガールズ|男性|男子|メンズ|ボーイズ)?'
     r'(?:アイドル(?:グループ|ユニット)?|グループ|ユニット|バンド)(?:です)?')
@@ -774,8 +782,33 @@ _REMAINDER = re.compile(
     r'(?:the)?restof|allother|remaining(?:images|photos|materials)')
 
 
+# Identify a change of subject independently of the permission verb. A
+# second predicate can abbreviate the subject to a possessive ("他社分").
+_NEW_SUBJECT = re.compile(
+    r'(?:他|ほか|別|ほかの|別の|他の|その他の?|全)(?:の)?'
+    r'(?:組|者|社|出演者|出演グループ|団体|ユニット|アーティスト|グループ|メンバー|素材|画像|写真|カット|データ|分)|'
+    r'(?:ほか|他|それ以外|残り)(?:について|に関して|に関する|に限り|には)|'
+    r'(?:分|各組|全員)(?:に限り|は|も|には)')
+
+
+def _changes_subject(text):
+    if _NEW_SUBJECT.search(text):
+        return True
+    # A comma following an actual ruling closes its scope. Never assign
+    # an unresolved follow-up to a guest or a logo just from the first noun.
+    parts = re.split(r'[、,]', text)
+    for part, following in zip(parts, parts[1:]):
+        # A coordinated requirement without its own subject still belongs
+        # to the named asset. Only accept a complete, isolated requirement.
+        if re.fullmatch(r'(?:クレジット(?:表記)?|出典明記|事前申請)(?:必須|が必要)(?:です)?', following):
+            continue
+        if re.search(r'可|要|禁止|自由|厳禁|必須|ok|ng|ます|です|できる|認める', part):
+            return True
+    return False
+
+
 def _broader_scope(text):
-    return bool(_REMAINDER.search(text) or re.search(
+    return bool(_REMAINDER.search(text) or _changes_subject(text) or re.search(
         r'以外|除(?:く|き|い|外)|含(?:む|め|ま|ん)|はじめ|問わず|だけでなく|のみならず|'
         r'どの.{0,20}も|いずれの|すべての|全ての|'
         r'except|excluding|otherthan|including|notlimitedto|apartfrom', text))
@@ -785,11 +818,12 @@ def _broader_scope(text):
 # whose photograph is restricted. Only strip that qualifier immediately
 # after an explicitly bound subject, then check the entire remaining text.
 _LOCAL_QUALIFIER = re.compile(
-    r'(?:の(?:利用|使用|掲載))?(?:は|を|については|に関しては)、?'
-    r'(?:(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|紙面|会報)|'
-    r'(?:有料|一般|ファンクラブ)?(?:会員|関係者|本人|主催者|報道機関)|'
-    r'(?:報道|取材|告知|宣伝|広報)(?:用|目的)?|'
-    r'[月火水木金土日]曜日|平日|休日|当日|公演日|[0-9]{1,2}月[0-9]{1,2}日)'
+    r'^(?:の(?:利用|使用|掲載))?(?:は|を|については|に関しては)、?'
+    r'(?:(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|紙面|会報|新聞|テレビ|雑誌|'
+    r'ラジオ|フライヤー?|チラシ|ポスター|印刷物|紙媒体)|'
+    r'(?:有料|一般|ファンクラブ|報道|運営|主催)?(?:会員|関係者|本人|主催者|スタッフ|所属事務所|報道機関)|'
+    r'(?:イベント|公演)?(?:報道|取材|告知|宣伝|広報)(?:用|目的)?|'
+    r'[月火水木金土日]曜日|平日|休日|土日(?:祝日?)?|午[前後]中?|(?:公演)?当日|公演日|[0-9]{1,2}月[0-9]{1,2}日)'
     r'(?:以外|いがい|を(?:除き|のぞき|除いて|のぞいて))')
 
 
@@ -812,14 +846,14 @@ def _other_only(text):
 def _exclusive_material(text):
     # A limitation *to* a logo or an exemption *for* a logo both affect
     # other materials. Only a statement about the logo alone is independent.
-    if re.search(OTHER, text) and _REMAINDER.search(text):
-        return True
     if re.fullmatch(
-            r'(?:この|本)?ロゴ(?:だけ|のみ|に限り)(?:は|に限り|については)?、?'
-            r'(?:(?:事前[のに]?)?(?:申請|連絡|相談|承諾|許可|承認|クレジット表記)'
+            r'(?:この|本)?ロゴ(?:だけ|のみ|に限り|に限って)(?:は|に限り|については)?、?'
+            r'(?:(?:事前[のに]?)?(?:申請書の提出|申請|連絡|相談|承諾|許可|承認|クレジット表記)'
             r'(?:が必要(?:です)?|してください|必須)|'
             r'(?:使用|利用|掲載)?(?:を|は)?禁止(?:です|します)?)', text):
         return False
+    if re.search(OTHER, text) and (_REMAINDER.search(text) or _changes_subject(text)):
+        return True
     return bool(re.search(
         OTHER + r'(?:だけ|のみ|に限|以外|を除|は除)|'
         r'(?:対象|範囲|(?:使え|許可|許諾|認め|利用|使用).{0,16}の)(?:とするの)?(?:は|:).{0,140}' + OTHER, text))
@@ -830,7 +864,7 @@ def _unrelated_notice(text):
     # A complete ticket-sales announcement (including press admissions)
     # is independent of press-photo licensing. Never consume a suffix.
     if re.fullmatch(
-            r'(?:本日(?:の)?)?(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|'
+            r'(?:本日(?:分)?の?)?(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|'
             r'(?:入場)?整理券の?(?:配布|配付|受付))(?:を|は|が)?(?:すでに|既に)?'
             r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
             r'(?:前売り?券|当日券|入場券|チケット)(?:は|が)?完売(?:しました|いたしました|です)?|'
@@ -866,6 +900,8 @@ WAIVER = re.compile(
     r'(?:(?:(?:クレジット|撮影者(?:名|の氏名)?)(?:の)?(?:表記|記載|表示|明記)?|'
     r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾|一報))'
     r'(?:(?:は|が)?(?:一切)?(?:不要|任意)(?:です)?|(?:の)?(?:は|が)?(?:一切)?必要(?:は|が)?(?:ありません|ございません))|'
+    r'(?:写真|画像|アー写)の?(?:使用|利用|掲載)時に(?:クレジット|撮影者名)を'
+    r'(?:記載|表記|明記)する必要(?:は|が)ありません|'
     + DATE_TERM + r'(?:(?:や|・|と|、)' + DATE_TERM + r')*(?:は|が)(?:一切)?(?:ありません|ございません|なし)|'
     r'(?:トリミング|リサイズ|サイズ変更)(?:も|は)(?:自由です|自由にできます|可能です|okです))')
 
@@ -931,8 +967,12 @@ _RIGHTS_AXES = {
     'withdrawal': re.compile(
         r'前言|訂正|変更後|新たな規定|新方針|反故|取り決め|取決め|取りやめ|なかったこと|なかった事|取り消し|見合わせ|'
         r'(?:今後|以後|本日|ただ今|当面).{0,20}(?:中止|休止|停止|見送|終了|撤回)|'
-        r'(?:(?:stop|cease|discontinue|suspend)(?:the|all|any|further){0,3}'
-        r'(?:using|usage|use|posting|publishing|distribution|sharing)|takedown|remove|refrainfrom)'
+        r'(?:take|taking|taken).{0,70}(?:portraits?|photos?|photographs?|pictures?|images?|shots?).{0,16}down|'
+        r'(?:put|place).{0,80}(?:use|usage|distribution|photos?|images?|pictures?).{0,48}onhold|'
+        r'(?:withdraw|retract|cancel|rescind).{0,42}(?:consent|approval|authori[sz]ation|use|usage|publication)|'
+        r'(?:approvals?|consent|authori[sz]ation|licen[cs]es?).{0,64}(?:void|invalid|cancelled|canceled|lapsed)|'
+        r'(?:(?:stop|halt|pause|cease|discontinue|suspend)(?:the|all|any|further){0,3}'
+        r'(?:using|usage|use|posting|publishing|distribution|sharing)|takedown|remove|delete|refrainfrom)'
         r'.{0,48}(?:portraits?|photos?|pictures?|images?|materials?|likeness|shots?)|'
         r'revok|revocat|rescinded|withdrawn|withdrawal|permissioncancel|newpolicy|supersed|prohibit|forbidden'),
     'instruction': re.compile(

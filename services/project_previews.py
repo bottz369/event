@@ -115,16 +115,41 @@ def render_source(draft, rows):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def _vertical_offsets(draft):
+    return _digest({k: v for k, v in draft.flyer_settings.items() if k.endswith('_pos_y')})
+
+
+def _stamp_layout(payload, draft):
+    # Layout hints can only be used for a fresh draw. The complete source
+    # fingerprint remains mandatory for saving or distributing existing bytes.
+    payload['empty_subtitle_offsets'] = None if draft.subtitle else _vertical_offsets(draft)
+
+
 def added_subtitle(draft, rows):
-    """Only reconstruct a prior flow when the subtitle is the sole change."""
+    """Recover the empty subtitle flow across date and horizontal edits."""
     from copy import copy
     stamp = draft.flyer_settings.get(KEY)
     if not (draft.subtitle and isinstance(stamp, dict) and stamp.get('render_source')
             and _intact(stamp)):
         return False
+    if 'empty_subtitle_offsets' in stamp:
+        return stamp['empty_subtitle_offsets'] == _vertical_offsets(draft)
+    # Previous previews did not record the separate placement hint.
     previous = copy(draft)
     previous.subtitle = ''
-    return stamp['render_source'] == render_source(previous, rows)
+    if stamp['render_source'] == render_source(previous, rows):
+        return True
+    # Pre-existing saved projects have only a whole-draft fingerprint. A
+    # matching saved generation can supply the original positions, never
+    # permission to distribute the previous images with the edited text.
+    if not draft.id or stamp.get('project_id') != draft.id:
+        return False
+    from services.production_update import load_target
+    saved = load_target(draft.id)
+    original = saved['draft']
+    return (not original.subtitle and original.flyer_settings.get(KEY) == stamp
+            and render_source(original, saved['rows']) == stamp['render_source']
+            and _vertical_offsets(original) == _vertical_offsets(draft))
 
 
 def artwork_source(background, logo):
@@ -240,6 +265,7 @@ def snapshot(images, settings=None, *, draft=None, rows=None, artwork=None):
                    provenance=source_signature({} if settings is None else settings))
     if draft is not None:
         payload['render_source'] = render_source(draft, rows)
+        _stamp_layout(payload, draft)
         if artwork is not None:
             payload['artwork'] = artwork
     payload['checksum'] = _digest(payload)
@@ -434,6 +460,7 @@ def bind_project(payload, db, project):
     payload['project_source'] = fingerprint(project, rows)
     restored = restore_draft(project, rows)
     payload['render_source'] = render_source(restored, rows)
+    _stamp_layout(payload, restored)
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
     return payload

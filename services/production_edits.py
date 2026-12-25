@@ -290,9 +290,11 @@ def apply(draft, rows, operations):
         raise ValueError('OPENがSTARTより後になっています。')
     if minute(project.start_time)+sum(r.duration+r.adjustment for r in result) >= 24*60:
         raise ValueError('出演時間が日付をまたいでいます。時刻を確認してください。')
-    counts = project.grid_settings.get('row_counts_str', '')
+    # An empty split delegates row selection to the renderer. In particular
+    # changing artwork must not turn its automatic layout into one act per row.
+    counts = project.grid_settings.get('row_counts_str') or ''
     count = len(project.grid_settings['order'])
-    if count and sum(int(n) for n in counts.split(',') if n.strip()) != count:
+    if count and counts.strip() and sum(int(n) for n in counts.split(',') if n.strip()) != count:
         number = min(project.grid_settings.get('rows', 4), count)
         sizes = [count//number + (1 if i >= number-count%number else 0) for i in range(number)]
         project.grid_settings.update(rows=number, row_counts_str=','.join(map(str, sizes)))

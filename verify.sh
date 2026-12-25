@@ -34,6 +34,6 @@ python3 -m pytest tests/test_timetable_stage_events.py -q --disable-warnings
 python3 -m pytest tests/test_timetable_venues.py -q --disable-warnings
 python3 -m pytest tests/test_asset_fetch_failures.py -q --disable-warnings
 if [ -n "${BOT_TEST_PYTHON:-}" ]; then
-  "$BOT_TEST_PYTHON" -m pytest checks/test_unknown_qa4.py checks/test_publication_qa4.py checks/test_integrity_qa5.py checks/test_integrity_qa6.py checks/test_integrity_qa7.py checks/test_integrity_qa8.py -q --disable-warnings
+  "$BOT_TEST_PYTHON" -m pytest checks/test_unknown_qa4.py checks/test_publication_qa4.py checks/test_integrity_qa5.py checks/test_integrity_qa6.py checks/test_integrity_qa7.py checks/test_integrity_qa8.py checks/test_integrity_qa9.py -q --disable-warnings
 fi
 echo "=== VERIFY_ALL_GREEN ==="

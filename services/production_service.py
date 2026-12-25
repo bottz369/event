@@ -174,7 +174,8 @@ def open_background(data):
 
 
 @draft_render
-def render_package(draft,rows,background=None,logo=None,template=None,preserve_layout=False,anchors=None):
+def render_package(draft,rows,background=None,logo=None,template=None,preserve_layout=False,anchors=None,
+                   *, subtitle_added=False):
     """Render both finished variants through existing renderers, without any persistence."""
     from services import font_service,event_format_service,production_layout as layout
     from logic_grid import generate_grid_image
@@ -195,7 +196,7 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     if initialize:
         preserve_layout = False
     restore_baselines = (preserve_layout and not anchors and template is None
-                         and previews.added_subtitle(project, rows))
+                         and (subtitle_added or previews.added_subtitle(project, rows)))
     if template is not None:
         from services.production_templates import apply
         project=apply(project,rows,template)

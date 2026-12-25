@@ -215,8 +215,10 @@ def _render(state):
     with WORK:
         template=draft.settings.pop('_line_template',None)
         has_layout = bool(draft.flyer_settings.keys() - {'event_type', 'planned_artist_count'})
-        package = production_service.render_package(draft, current['rows'], current.get('background'), current.get('logo'),
-            template=template,preserve_layout=has_layout and template is None,anchors=current.get('anchors'))
+        package = production_service.render_package(
+            draft, current['rows'], current.get('background'), current.get('logo'),
+            template=template, preserve_layout=has_layout and template is None,
+            anchors=current.get('anchors'), subtitle_added=current.get('subtitle_added', False))
     state['current'] = {k: package[k] for k in ('draft', 'rows', 'background', 'logo')}
     state['current']['anchors']=package['metadata'].get('grid')
     state['images'] = package['images']
@@ -438,7 +440,12 @@ def _edit(state, text, user, config):
         return
     draft, rows, pending = production_edits.apply(current['draft'], current['rows'], plan['operations'])
     _remember(state)
-    state['current'] = dict(draft=draft, rows=rows, background=current.get('background'), logo=current.get('logo'),anchors=current.get('anchors'))
+    # apply() discards the stale preview. Retain only the fact needed to
+    # measure the previous text flow when no live layout anchors survived.
+    state['current'] = dict(draft=draft, rows=rows, background=current.get('background'),
+                            logo=current.get('logo'), anchors=current.get('anchors'),
+                            subtitle_added=bool(draft.subtitle and
+                                                (not current['draft'].subtitle or current.get('subtitle_added'))))
     state['pending'] = [p for p in pending if p['kind'] != 'generate_background' and 'attachment' not in p]
     for item in pending:
         if 'attachment' in item:
