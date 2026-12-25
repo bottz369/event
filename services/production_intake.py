@@ -4,6 +4,7 @@ import datetime as dt
 import hmac
 import io
 import json
+import os
 import re
 import unicodedata
 import zipfile
@@ -12,7 +13,7 @@ import requests
 
 MAX_UPLOAD = 10 * 1024 * 1024
 MAX_TEXT = 60000
-TEXT_MODEL = 'gpt-5-mini'
+TEXT_MODEL = os.environ.get('OPENAI_TEXT_MODEL','gpt-5.4-mini')
 
 
 def _obj(fields):

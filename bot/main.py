@@ -1059,7 +1059,7 @@ def _reply_intake_template(event_type: str, reply_token: str,
     reply_text(reply_token, template, config.channel_access_token)
 
 
-def _parse_intake_and_reply(text: str, reply_token: str, config: BotConfig) -> None:
+def _parse_intake_and_reply(text: str, reply_token: str, config: BotConfig, owner=None) -> None:
     """記入テンプレを解析してエコー確認を返す。★別スレッドから呼ばれる想定。
 
     LLM 呼び出しは数秒かかるので callback を待たせない(reply token は約 1 分有効)。
@@ -1093,19 +1093,27 @@ def _parse_intake_and_reply(text: str, reply_token: str, config: BotConfig) -> N
         from services import intake_draft_store
 
         data = parsed.get("data") or {}
+        from services import artist_automation as auto
+        note = ""
+        if owner and _is_owner(owner, config) and auto.enabled():
+            note = auto.research(data, text)
         draft_id = intake_draft_store.save_draft(data)
         echo = event_intake.format_intake_echo(parsed)
+        if note:
+            echo += "\n" + note + "\n作成ボタンで新規登録に進みます。確認済みの宣材は保存後に登録します。"
         if not draft_id:
             # 取り置きに失敗したらボタンを出さない(押しても作れないボタンを出さない)
             logger.error("intake draft could not be saved; replying echo only")
             reply_text(reply_token, echo, config.channel_access_token)
             return
 
-        reply_messages(
-            reply_token,
-            [build_intake_echo_message(echo, draft_id, data.get("event_type"))],
-            config.channel_access_token,
-        )
+        msgs = [build_intake_echo_message(echo, draft_id, data.get("event_type"))]
+        if note:
+            from bot.auto_production import _push
+            if _push(owner, msgs, config):
+                return
+            logger.warning("intake review push failed; trying reply")
+        reply_messages(reply_token, msgs, config.channel_access_token)
     except Exception as e:
         logger.error("intake parse crashed: %s", e, exc_info=True)
         try:
@@ -1143,7 +1151,7 @@ def build_intake_echo_message(echo: str, draft_id: str, event_type=None) -> dict
 
 def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
                       event_type=None, overwrite_project_id=None,
-                      skip_duplicate_check: bool = False) -> None:
+                      skip_duplicate_check: bool = False, owner=None) -> None:
     """下書きからプロジェクトを作り、たたき台 2 枚を返す。★別スレッドから呼ばれる想定。
 
     作成 + 画像生成で数十秒かかりうるので callback を待たせない。
@@ -1157,15 +1165,30 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
             reply_text(reply_token, MSG_DRAFT_EXPIRED, config.channel_access_token)
             return
 
+        from services import artist_automation as auto
+        data.pop("_research_settings", None)
+        automatic = (owner and _is_owner(owner, config) and auto.enabled()
+                     and overwrite_project_id is None and auto.META in data)
+
         # 日付重複: まだ聞いていなければ先に 3 択を出す(この時点では作らない)
         if overwrite_project_id is None and not skip_duplicate_check:
             found = intake_creation.find_projects_by_event_date(data.get("event_date"))
             if found:
+                # Keep a manual category choice across the duplicate-date prompt.
+                if automatic and event_type in auto.LABEL and data.get("event_type") != event_type:
+                    revised = intake_draft_store.save_draft(dict(data, event_type=event_type))
+                    if not revised:
+                        reply_text(reply_token, MSG_CREATE_FAILED, config.channel_access_token)
+                        return
+                    intake_draft_store.delete_draft(draft_id)
+                    draft_id = revised
                 reply_messages(reply_token,
                                [build_duplicate_prompt(found, draft_id)],
                                config.channel_access_token)
                 return
 
+        if automatic:
+            auto.prepare(data, data["artists"], data.setdefault("_research_settings", {}))
         pid = intake_creation.create_project_from_intake(
             data, event_type=event_type, overwrite_project_id=overwrite_project_id)
         if pid is None:
@@ -1175,6 +1198,7 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
         # 作成できたので下書きは役目を終える(失敗しても TTL で消える)
         intake_draft_store.delete_draft(draft_id)
 
+        report = auto.finish(data["_research_settings"], data["artists"]) if automatic else ""
         messages, failures = render_draft_set_for_project(pid)
         notice = build_created_notice(
             pid,
@@ -1182,6 +1206,21 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
             rows=len(intake_creation.build_rows_from_intake(data)),
             overwritten=overwrite_project_id is not None,
         )
+        if automatic:
+            from bot.auto_production import _push
+            notice = f"案件 #{pid} を作成しました（出演者 {len(data['artists'])}組）。"
+            if report:
+                notice += "\n" + report
+            if failures:
+                notice += "\n画像の確認：" + "、".join(dict.fromkeys(
+                    f.get("name") or f.get("kind") or "画像" for f in failures))[:550]
+            if not _push(owner, messages + [dict(type="text",text=notice)], config):
+                logger.warning("intake result push failed: pid=%s", pid)
+                try:
+                    reply_text(reply_token, notice, config.channel_access_token)
+                except Exception:
+                    logger.warning("intake saved but delivery unavailable: pid=%s", pid)
+            return
         messages = messages + [{"type": "text", "text": notice}]
         # 未登録アーティストにはその場で登録できるボタンを付ける(C-6b)
         warn = build_failure_message(failures, pid)
@@ -1222,11 +1261,12 @@ def _cancel_draft(draft_id: str, reply_token: str, config: BotConfig) -> None:
 
 
 def _spawn_intake_parse(text: str, reply_token: str,
-                        config: BotConfig) -> threading.Thread:
+                        config: BotConfig, owner=None) -> threading.Thread:
     """テンプレ解析を daemon thread に逃がして即座に戻る(callback は 200 をすぐ返す)。"""
     t = threading.Thread(
         target=_parse_intake_and_reply,
         args=(text, reply_token, config),
+        kwargs={"owner":owner} if owner else {},
         daemon=True,
         name="intake-parse",
     )
@@ -1314,9 +1354,11 @@ def _handle_postback(parsed: dict, reply_token: str, user_id: Optional[str],
     if action == ACTION_CANCEL:
         _cancel_draft(parsed["draft"], reply_token, config)
         return
+    dm = user_id[3:] if user_id and user_id.startswith("dm:") else None
+    extra = {"owner": dm} if dm and _is_owner(dm, config) and os.getenv("LINE_ARTIST_AUTOMATION") == "1" else {}
     if action == ACTION_CREATE:
         _spawn_creation(parsed["draft"], reply_token, config,
-                        event_type=parsed.get("type"))
+                        event_type=parsed.get("type"), **extra)
         return
     if action == ACTION_OVERWRITE:
         _spawn_creation(parsed["draft"], reply_token, config,
@@ -1324,7 +1366,7 @@ def _handle_postback(parsed: dict, reply_token: str, user_id: Optional[str],
         return
     if action == ACTION_FORCE_NEW:
         _spawn_creation(parsed["draft"], reply_token, config,
-                        skip_duplicate_check=True)
+                        skip_duplicate_check=True, **extra)
         return
 
     if action == ACTION_MORE_EVENT:
@@ -1668,7 +1710,10 @@ def handle_event(event: dict, config: BotConfig) -> None:
         #   種別は本文の【イベント種別】行から取り、無ければ LLM 推定に委ねる
         #   (判定できなければエコーにその旨が出る。対話での確認は C-2)。
         if _looks_like_filled_intake(cleaned):
-            _spawn_intake_parse(cleaned, reply_token, config)
+            if direct and os.getenv("LINE_ARTIST_AUTOMATION") == "1":
+                _spawn_intake_parse(cleaned, reply_token, config, owner=user_id)
+            else:
+                _spawn_intake_parse(cleaned, reply_token, config)
             return
         if _is_intake_request(cleaned):
             # C-1.1: いきなりテンプレを出さず、まず種別を選ばせる

@@ -184,6 +184,9 @@ def _analyze(state):
     state['result'] = analyze(_overview(state), state['document'] or 'タイムテーブル未提供',
                                *transport._credentials(), overview_only=not bool(state['document']))
     state['questions'] = state['result'].get('questions', [])
+    if not state.get('current'):
+        from services import artist_automation
+        artist_automation.review(state['result'], _overview(state), state.get('incoming_photos', {}))
 
 
 def _build(state):
@@ -209,8 +212,9 @@ def _build(state):
         _render(state)
     else:
         draft.settings.setdefault('artist_photos',{}).update(state.get('incoming_photos',{}))
-        from services.production_templates import decode, META
-        template = next((decode(t.data_json) for t in template_service.list_templates() if decode(t.data_json)[META].get('default')), None)
+        from services import artist_automation
+        artist_automation.attach(result['event'], draft)
+        template = artist_automation.template_for(result['event'], template_service.list_templates())
         from services import asset_service
         bg = asset_service.read_image_asset(template['bg_id']) if template and template.get('bg_id') else None
         logo = asset_service.read_image_asset(template['logo_id']) if template and template.get('logo_id') else production_service.read_default_logo()
@@ -378,6 +382,12 @@ def _save(state, user, config):
     state.update(project_id=pid, baseline=latest['revision'], uncertain=False, saved=True)
     state['current']['draft'] = latest['draft']
     state['current']['rows'] = latest['rows']
+    if latest['draft'].settings.get('artist_research_v1'):
+        from services import artist_automation
+        saved = latest['draft']
+        report = artist_automation.finish_draft(saved)
+        if report:
+            state['notice'] = report
 
 
 def _run(user, config, state, action, payload):

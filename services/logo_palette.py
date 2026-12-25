@@ -9,7 +9,8 @@ from PIL import Image
 
 from services import image_studio as studio
 
-MODEL = 'gpt-5-mini'
+from services.production_intake import TEXT_MODEL
+MODEL = TEXT_MODEL
 SCHEMA = dict(type='object',additionalProperties=False,
     properties=dict(color=dict(type='string'),brightness=dict(type='integer',minimum=50,maximum=150),
                     reason=dict(type='string')),required=['color','brightness','reason'])

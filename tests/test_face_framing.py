@@ -97,7 +97,7 @@ def test_timetable_guards_before_irreversible_strip_crop(monkeypatch,detector):
     monkeypatch.setattr(tt.requests,'get',lambda *a,**kw:Mock(status_code=200,content=data.getvalue()))
     result=tt._load_and_fit_tt('https://example.com/photo.png',1740,159,'new.png')
     assert result.size==(1740,159)
-    assert result.getpixel((0,0))[:3]==(0,0,0)
+    assert result.convert('RGB').getextrema() == ((255, 255),) * 3
     assert ff.visible(detector.return_value,ff.protect(image,'new.png',target=(1740,159)),image.size,(1740,159))
     tt._load_and_fit_tt('https://example.com/photo.png',1000,120,'new.png')
     detector.assert_called_once()

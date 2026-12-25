@@ -40,10 +40,10 @@ def render():
         st.session_state.setdefault('tt_style_goods_prefix', style['goods_prefix'])
         st.text_input('物販時間の前に付ける表記', key='tt_style_goods_prefix',
                       on_change=_change, args=('goods_prefix',), max_chars=40)
-        for label, field in [('写真を横幅いっぱいに表示する', 'photo_cover'),
+        for label, field in [('顔位置の自動調整を使わず中央で切り抜く', 'photo_cover'),
                              ('物販の記載がない欄は空欄にする', 'blank_goods')]:
             st.session_state.setdefault('tt_style_' + field, style[field])
             st.checkbox(label, key='tt_style_' + field, on_change=_change, args=(field,))
-        st.caption('横幅いっぱいの表示では、写真の上下がトリミングされます。')
+        st.caption('写真は常に横幅いっぱいに表示します。上下が切れる場合があります。')
         st.caption('100%が従来のサイズです。長い文字は欄内に収まるよう自動縮小します。保存すると画像を更新します。複数部では全ての部に適用します。')
         st.button('タイムテーブルの表示設定を初期値に戻す', key='btn_tt_style_reset', on_click=_reset)

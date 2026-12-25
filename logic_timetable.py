@@ -324,6 +324,9 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
                         # image_cache 無しの直列フォールバック経路(外部/旧呼び出し用)。
                         # prefetch を通らないので、ここで失敗を拾う必要がある。
                         img = load_image(url)
+                        if img is not None and not style.get('photo_cover'):
+                            from services.face_framing import fit_timetable
+                            img = fit_timetable(img, artist.image_filename, (int(row_width), int(row_height)))
                         if img is None and failures is not None:
                             # 同じアーティストが複数行にいても 1 件だけ記録する
                             if not any(f.get("kind") == "artist_photo" and f.get("name") == name_str

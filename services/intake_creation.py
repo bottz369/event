@@ -217,6 +217,8 @@ def create_project_from_intake(parsed: dict, event_type=None,
             )
 
         draft = build_draft_from_intake(data, event_type, project_id=proj.id)
+        if overwrite_project_id is None and data.get("_research_settings"):
+            draft.settings.update(data["_research_settings"])
         project_repo.apply_draft(proj, draft)
         db.commit()
 

@@ -164,12 +164,36 @@ def protect(image, filename, crop=(1., 0, 0), target=(800, 450)):
     return corrected(info, crop, image.size, target)
 
 
+def _face_center(boxes, axis, fraction):
+    """Cover crop. Prefer all faces, otherwise the densest band of face centres."""
+    if not boxes or fraction >= 1:
+        return .5
+    starts = [b[axis] for b in boxes]
+    ends = [b[axis+2] for b in boxes]
+    left, right = min(starts), max(ends)
+    if right - left <= fraction:
+        # Preserve the centre crop whenever it already covers every face.
+        offset = max(right - fraction, min(left, (1 - fraction) / 2))
+    else:
+        centres = [(a + b) / 2 for a, b in zip(starts, ends)]
+        def score(pos):
+            return (sum(pos <= c <= pos + fraction for c in centres),
+                    sum(max(0, min(pos + fraction, b) - max(pos, a))
+                        for a, b in zip(starts, ends)),
+                    -abs(pos + fraction / 2 - .5))
+        offsets = [min(1 - fraction, max(0, c - shift))
+                   for c in centres for shift in (0, fraction / 2, fraction)]
+        offset = max(offsets, key=score)
+    return max(0., min(1., offset / (1 - fraction)))
+
+
 def fit_timetable(image, filename, target):
-    from logic_grid import apply_manual_crop
-    crop = protect(image, filename, target=target)
-    if crop == (1., 0, 0):
-        return ImageOps.fit(image, target, method=Image.Resampling.LANCZOS, centering=(.5, .5))
-    return apply_manual_crop(image, *crop, *target)
+    """Never pad a timetable strip. Leave the grid's protective zoom unchanged."""
+    info = bounds(filename, image)
+    boxes = info['boxes'] if info else []
+    ratio = (target[0] * image.height) / (target[1] * image.width)
+    centre = (_face_center(boxes, 0, ratio), _face_center(boxes, 1, 1 / ratio))
+    return ImageOps.fit(image, target, method=Image.Resampling.LANCZOS, centering=centre)
 
 
 def registration(file_obj, filename):

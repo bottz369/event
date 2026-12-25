@@ -83,7 +83,7 @@ def test_analyze_is_one_structured_call_and_rejects_invented_evidence(monkeypatc
     assert intake.analyze('overview',text,'key','secret','secret')['event']==event()
     payload=post.call_args.kwargs['json']
     assert payload['response_format']['json_schema']['strict'] is True
-    assert payload['model']=='gpt-5-mini'
+    assert payload['model']==intake.TEXT_MODEL
     output['parts'][0]['rows'][0]['start']='10:20'
     with pytest.raises(ValueError,match='根拠'):intake.analyze('overview',text,'key','secret','secret')
     assert post.call_count==2

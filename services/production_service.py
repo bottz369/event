@@ -316,6 +316,9 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
             errors=issues(meta)
             if errors:raise ValueError('保存する配置の検査を通過しませんでした：'+'、'.join(errors[:3]))
             results[variant]=png(image);metadata[variant]=meta
+    # Keep the reviewed event type across appearance-only template applications.
+    if draft.flyer_settings.get('event_type') in ('girls','mens'):
+        styles['event_type'] = draft.flyer_settings['event_type']
     project.flyer_settings=styles
     # Store generated title as a logo too, so the saved normal editor reproduces it.
     logo_data=png(logo_image)

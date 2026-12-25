@@ -166,7 +166,8 @@ def test_ai_palette_uses_two_bounded_images_and_preserves_alpha(monkeypatch):
     assert a.shape==b.shape and np.array_equal(a[:,:,3],b[:,:,3])
     post.assert_called_once()
     payload=post.call_args.kwargs['json']
-    assert payload['model']=='gpt-5-mini' and payload['response_format']['json_schema']['strict']
+    from services.production_intake import TEXT_MODEL
+    assert payload['model']==TEXT_MODEL and payload['response_format']['json_schema']['strict']
     images=payload['messages'][1]['content'][1:]
     assert len(images)==2
     for item in images:

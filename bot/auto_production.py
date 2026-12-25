@@ -58,6 +58,7 @@ class Session:
     target_page:int=0
     target_more:bool=False
     document_name:str=''
+    artist_report:str=''
 
 
 def _transport():
@@ -149,7 +150,7 @@ def _preview_messages(s):
 def _status(s):
     if s.busy:return [_text('処理中です。完了後に通知します。')]
     if s.stage=='choose':return _project_choices_message(s)
-    if s.project_id:return [_text(f'プロジェクト #{s.project_id} '+('を更新しました。' if s.target_id else 'に保存済みです。')+'アプリの一覧からも確認・編集できます。')]
+    if s.project_id:return [_text(f'プロジェクト #{s.project_id} '+('を更新しました。' if s.target_id else 'に保存済みです。')+'アプリの一覧からも確認・編集できます。'+('\n'+s.artist_report if s.artist_report else ''))]
     if s.uncertain:return [_text('保存結果をアプリの一覧で確認してください。重複防止のため、この下書きは再保存できません。')]
     if s.stage=='preview':return _preview_messages(s)
     if s.stage=='review':
@@ -213,12 +214,15 @@ def _analyze(s):
     from services import production_intake as intake
     if not s.overview or not s.document:raise ValueError('公演概要とタイムテーブル資料を送ってください。')
     s.result=intake.analyze(s.overview+'\n'+s.correction,s.document,*_credentials())
+    if not s.target_id:
+        from services import artist_automation
+        artist_automation.review(s.result, s.overview+'\n'+s.correction)
     s.stage='review';s.package=None;s.selected=None
 
 
 def _render(s):
     from services import production_service as production,artist_service,image_studio,template_service
-    from services.production_templates import decode,META
+    from services import artist_automation
     parts=[p for i,p in enumerate(s.result['parts']) if s.selected is None or i in s.selected]
     names=list(dict.fromkeys([r['artist'] for p in parts for r in p['rows']]+s.result['event']['artists']))
     aliases=production.match_names(names,[a.name for a in artist_service.list_artists()]);aliases.update(s.aliases)
@@ -227,11 +231,8 @@ def _render(s):
         from services import production_update
         production_update.ensure_current(s.target_id,s.baseline['revision'])
         draft,rows=production_update.merge_plan(s.baseline['draft'],s.baseline['rows'],draft,rows)
-    template=None
-    for item in ([] if s.target_id else template_service.list_templates()):
-        try:value=decode(item.data_json)
-        except ValueError:continue
-        if value[META].get('default'):template=value;break
+    template = None if s.target_id else artist_automation.template_for(
+        s.result['event'], template_service.list_templates())
     if s.target_id:
         from services.production_templates import capture
         template=capture(s.baseline['draft'])
@@ -270,6 +271,9 @@ def _render(s):
             logo=match_logo(logo,bg,*_credentials())['data']
             s.logo_cache=dict(hash=fingerprint,data=logo)
     elif s.logo_tint!='元の色':logo=image_studio.recolor(logo,image_studio.PALETTES[s.logo_tint])
+    if not s.target_id:
+        from services import artist_automation
+        artist_automation.attach(s.result['event'],draft)
     s.package=production.render_package(draft,rows,bg,logo,template=template)
     s.package['asset_ids'].update(reused)
     s.stage='preview'
@@ -304,6 +308,10 @@ def _save(s):
         if isinstance(exc,ProjectChanged):s.uncertain=False
         raise
     s.uncertain=False;s.stage='saved'
+    if not s.target_id:
+        from services import artist_automation
+        saved=package['draft']
+        s.artist_report=artist_automation.finish_draft(saved)
 
 
 def _run(user,s,config,action,message=None):
