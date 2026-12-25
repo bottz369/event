@@ -527,7 +527,7 @@ class EvidencePage(HTMLParser):
             return False
         named = re.match(re.escape(subject[1]) + r'(?:の|は|:)', clause)
         if named:
-            return _guest_only(clause[named.end():])
+            return _guest_only(clause[named.end():], subject[1])
         if _broader_scope(clause):
             return False
         if owner.tag not in ('figure', 'div') or not re.search(r'[\s:・_/-]'+PHOTO+r'$', raw_label.strip(), re.I):
@@ -763,19 +763,22 @@ PERMISSION = re.compile(r'(?:(.{1,140}?)(?:は|を|:|について))?'+PURPOSE+r'
 DIRECT_GRANT = re.compile(
     r'([^、。;]{1,140}?)(?:は|を|の(?=(?:イベント|公演)(?:の)?告知への))'
     r'(?:イベント|公演)(?:の)?告知(?:に|用に|への)'
-    r'(?:使えます|(?:ご)?自由にお使いください|(?:使用|利用)(?:を許可します|して構いません))')
+    r'(?:使えます|お使いいただけます|(?:ご)?自由にお使いください|掲載を許可します|'
+    r'(?:使用|利用)(?:を許可します|して(?:いただいて)?構いません))')
 PROFILE_DESCRIPTION = re.compile(
     r'(?:は|とは|:)(?:女性|女子|ガールズ|男性|男子|メンズ|ボーイズ)?'
     r'(?:アイドル(?:グループ|ユニット)?|グループ|ユニット|バンド)(?:です)?')
 
 
 def _mentions_photos(text):
-    return bool(re.search(PHOTO+r'|写真|画像|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
+    return bool(re.search(PHOTO+r'|写真|画像|宣材|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
 
 
 # Scope can move to other photos without repeating a noun, including in
 # an attribute or after an exception. Resolve this before ignoring a card.
 _REMAINDER = re.compile(
+    r'残余|残部|未(?:記載|掲載|指定|明記|表記)|上記全員|全員(?:について|を対象)|'
+    r'(?:ページ|公演|サイト)全体|全(?:掲載|配布|公開)物|全(?:デザイン|素材|肖像)|'
     r'残り|残る|残った|それ以外|そのほか|その他|ほか(?:の|は|も)|他(?:は|も|の|グループ|者|社)|'
     r'(?:を|は)(?:のぞ|除|別に|別と|例外|対象外)|(?:だけ|のみ)(?:を|は)?例外|'
     r'いがい|に加え|ならびに|に限らず|を含|全(?:ての)?(?:グループ|出演者|アーティスト)|'
@@ -791,19 +794,34 @@ _NEW_SUBJECT = re.compile(
     r'(?:分|各組|全員)(?:に限り|は|も|には)')
 
 
+# Once a statement about another asset has reached a ruling, only
+# *complete* coordinated requirements can inherit its scope. A line break
+# or whitespace may disappear during HTML normalization.
+_RULING = re.compile(r'可(?:能)?|要|禁止|自由|厳禁|必須|ok|ng|ます|です|できる|認める|無償')
+_CLAUSE_BREAK = re.compile(r'[、,/・:―—–(【「]+')
+_LOCAL_RULE = re.compile(
+    r'(?:ただし、?)?(?:ロゴの)?'
+    r'(?:(?:クレジット(?:表記)?|出典明記|事前申請|撮影者(?:名)?の明記)(?:必須|が必要)|'
+    r'要クレジット|(?:加工|転載|使用|掲載|利用|複製|配布)(?:は|を|も)?禁止)(?:です)?')
+
+
 def _changes_subject(text):
     if _NEW_SUBJECT.search(text):
         return True
-    # A comma following an actual ruling closes its scope. Never assign
-    # an unresolved follow-up to a guest or a logo just from the first noun.
-    parts = re.split(r'[、,]', text)
-    for part, following in zip(parts, parts[1:]):
-        # A coordinated requirement without its own subject still belongs
-        # to the named asset. Only accept a complete, isolated requirement.
-        if re.fullmatch(r'(?:クレジット(?:表記)?|出典明記|事前申請)(?:必須|が必要)(?:です)?', following):
-            continue
-        if re.search(r'可|要|禁止|自由|厳禁|必須|ok|ng|ます|です|できる|認める', part):
+    # Explicitly coordinated constraints keep their subject. Once a ruling
+    # ends, require every subsequent fragment to resolve, including the
+    # fragment after a credit or permission requirement.
+    complete = False
+    for part in _CLAUSE_BREAK.split(text):
+        if complete and not _LOCAL_RULE.fullmatch(part):
             return True
+        complete |= bool(_RULING.search(part))
+        # A second subject can follow a collapsed <br> with no separator.
+        match = re.search(r'使用可(?:能)?|掲載可(?:能)?|利用可(?:能)?|申請不要|禁止です|ok|無償', part)
+        if match:
+            tail = part[match.end():]
+            if re.search(r'は|にも|について|に関して|もまた', tail[1:]) and not _LOCAL_RULE.fullmatch(tail):
+                return True
     return False
 
 
@@ -819,28 +837,35 @@ def _broader_scope(text):
 # after an explicitly bound subject, then check the entire remaining text.
 _LOCAL_QUALIFIER = re.compile(
     r'^(?:の(?:利用|使用|掲載))?(?:は|を|については|に関しては)、?'
-    r'(?:(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|紙面|会報|新聞|テレビ|雑誌|'
-    r'ラジオ|フライヤー?|チラシ|ポスター|印刷物|紙媒体)|'
-    r'(?:有料|一般|ファンクラブ|報道|運営|主催)?(?:会員|関係者|本人|主催者|スタッフ|所属事務所|報道機関)|'
+    r'(?:(?:主催者)?(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|youtube|紙面|会報|新聞|地方紙|テレビ|雑誌|'
+    r'ラジオ|パンフレット|フライヤー?|(?:告知用)?チラシ|ポスター|印刷物|紙媒体)|'
+    r'来場者|(?:弊社|当社)社員|記者会見|販売促進目的|公演前日|初日|'
+    r'(?:有料|一般|ファンクラブ|報道|運営|制作|主催)?(?:会員|関係者|本人|主催者|スタッフ|所属事務所|報道機関)|'
     r'(?:イベント|公演)?(?:報道|取材|告知|宣伝|広報)(?:用|目的)?|'
     r'[月火水木金土日]曜日|平日|休日|土日(?:祝日?)?|午[前後]中?|(?:公演)?当日|公演日|[0-9]{1,2}月[0-9]{1,2}日)'
     r'(?:以外|いがい|を(?:除き|のぞき|除いて|のぞいて))')
 
 
-def _guest_only(tail):
+def _guest_only(tail, subject):
+    # Repetition of the *same* guest on an additional local logo rule
+    # does not bring the requested artist into scope.
+    tail = re.sub(r'([、,])' + re.escape(subject) + r'のロゴ[もは]', r'\1', tail)
     material = re.match(r'(?:すべての|全ての|全部の)?(?:' + PHOTO + r'|写真|画像|素材)', tail)
     if material:
         tail = _LOCAL_QUALIFIER.sub('', tail[material.end():], count=1)
     # A second subject, including an unnamed one, cannot inherit the first
     # subject's exemption. Leave any uncertain continuation for review.
+    for part in _CLAUSE_BREAK.split(tail):
+        if 'ただし' in part and not _LOCAL_RULE.fullmatch(part):
+            return False
     return not (_broader_scope(tail) or _mentions_photos(tail)
                 or REFERS_TO_GRANT.search(tail)
-                or re.search(r'ですが|ますが|ただし|一方|しかし|もまた|および|及び', tail))
+                or re.search(r'ですが|ますが|一方|しかし|もまた|および|及び', tail))
 
 
 def _other_only(text):
     return (bool(re.search(OTHER, text)) and not _mentions_photos(text)
-            and not _EN_IMAGE.search(text))
+            and not _EN_IMAGE.search(text) and not _english_withdrawal(text))
 
 
 def _exclusive_material(text):
@@ -864,7 +889,7 @@ def _unrelated_notice(text):
     # A complete ticket-sales announcement (including press admissions)
     # is independent of press-photo licensing. Never consume a suffix.
     if re.fullmatch(
-            r'(?:本日(?:分)?の?)?(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|'
+            r'(?:本日(?:分)?の?)?(?:(?:前売り?券|当日券|(?:優先)?入場券|チケット)の?(?:販売|受付|予約)|'
             r'(?:入場)?整理券の?(?:配布|配付|受付))(?:を|は|が)?(?:すでに|既に)?'
             r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
             r'(?:前売り?券|当日券|入場券|チケット)(?:は|が)?完売(?:しました|いたしました|です)?|'
@@ -896,7 +921,7 @@ def _clauses(text):
 DATE_TERM = r'(?:(?:告知|掲載|公開|情報)?解禁日|(?:掲載|使用|利用|有効|配布)期限)'
 WAIVER = re.compile(
     r'(?:ただし、?)?'
-    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には?|に際して)?)?'
+    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には?|に際して|にあたって)?)?'
     r'(?:(?:(?:クレジット|撮影者(?:名|の氏名)?)(?:の)?(?:表記|記載|表示|明記)?|'
     r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾|一報))'
     r'(?:(?:は|が)?(?:一切)?(?:不要|任意)(?:です)?|(?:の)?(?:は|が)?(?:一切)?必要(?:は|が)?(?:ありません|ございません))|'
@@ -942,6 +967,15 @@ REFUSAL = re.compile(
 # Resolve positive full clauses and independently scoped materials first.
 _EN_IMAGE = re.compile(r'photograph|(?:this|these|all|our|press|artist|the|any)(?:photo|picture|image)|'
                        r'(?:photos?|images?|pictures?)(?:use|must|may|can|should|is|are|of|for|from|rights)')
+# A portrait caption alone carries no terms. Test the rights subject and
+# action independently so that either voice/order can express a withdrawal.
+_EN_SCOPE = re.compile(
+    r'portraits?|likeness(?:es)?|photos?|pictures?|images?|'
+    r'rights?(?:to|for|are|is)|permissions?|authori[sz]ations?|approvals?|licen[cs]es?')
+_EN_STOP = re.compile(
+    r'no(?:further|longer)|offlimits|(?:rights?|permission|usage|use|approval).{0,80}(?:void|invalid|lapsed)|'
+    r'(?:pull|recall|retire|remove|cease|stop|discontinue|withdraw|suspend|halt|rescind|cancel|revoke)|'
+    r'(?:do|must|may|can|should)not(?:use|print|publish|display|circulate|share|distribute)')
 _RIGHTS_AXES = {
     'asset': _EN_IMAGE,
     'channel': re.compile(
@@ -983,8 +1017,15 @@ _RIGHTS_AXES = {
 }
 
 
+def _english_withdrawal(value):
+    return bool(_EN_SCOPE.search(value) and _EN_STOP.search(value))
+
+
 def _rights_axes(value):
-    return {axis for axis, pattern in _RIGHTS_AXES.items() if pattern.search(value)}
+    axes = {axis for axis, pattern in _RIGHTS_AXES.items() if pattern.search(value)}
+    if _english_withdrawal(value):
+        axes.add('withdrawal')
+    return axes
 
 
 def restricted(clause, headings=''):

@@ -126,14 +126,21 @@ def _stamp_layout(payload, draft):
 
 
 def added_subtitle(draft, rows):
-    """Recover the empty subtitle flow across date and horizontal edits."""
+    """Recover the empty subtitle flow without discarding explicit offsets."""
     from copy import copy
     stamp = draft.flyer_settings.get(KEY)
     if not (draft.subtitle and isinstance(stamp, dict) and stamp.get('render_source')
             and _intact(stamp)):
         return False
     if 'empty_subtitle_offsets' in stamp:
-        return stamp['empty_subtitle_offsets'] == _vertical_offsets(draft)
+        offsets = stamp['empty_subtitle_offsets']
+        # A saved empty-subtitle layout can be remeasured using the edited
+        # positions. The renderer only compensates for text flow and checks
+        # collisions afterward. Keep unsaved/manual placements conservative.
+        if not offsets:
+            return False
+        return (offsets == _vertical_offsets(draft)
+                or bool(draft.id and stamp.get('project_id') == draft.id))
     # Previous previews did not record the separate placement hint.
     previous = copy(draft)
     previous.subtitle = ''
@@ -148,8 +155,7 @@ def added_subtitle(draft, rows):
     saved = load_target(draft.id)
     original = saved['draft']
     return (not original.subtitle and original.flyer_settings.get(KEY) == stamp
-            and render_source(original, saved['rows']) == stamp['render_source']
-            and _vertical_offsets(original) == _vertical_offsets(draft))
+            and render_source(original, saved['rows']) == stamp['render_source'])
 
 
 def artwork_source(background, logo):

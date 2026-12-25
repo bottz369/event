@@ -464,9 +464,12 @@ def _edit(state, text, user, config):
             state['current']['background'] = state['bg_cache']['data']
             draft.flyer_settings['bg_id'] = 0
             _checkpoint(user, config, state)
-    # A selected asset must replace the cached material as well.
+    # An explicit selection requests the current object, even if its ID
+    # did not change. _render reloads it before enabling save or handoff.
+    selected = {op['key'] for op in plan['operations'] if op['op'] == 'asset'}
     for kind, key in (('background','bg_id'), ('logo','logo_id')):
-        if draft.flyer_settings.get(key) != current['draft'].flyer_settings.get(key) and draft.flyer_settings.get(key):
+        asset_id = draft.flyer_settings.get(key)
+        if asset_id and (kind in selected or asset_id != current['draft'].flyer_settings.get(key)):
             state['current'][kind] = None
     state['recent'] = (state['recent'] + [dict(request=text, summary=plan['summary'],
         before={k:getattr(current['draft'],k) for k in ('subtitle','venue_name','open_time','start_time')})])[-8:]
