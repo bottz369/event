@@ -158,20 +158,20 @@ class EvidencePage(HTMLParser):
     def handle_data(self, data):
         self.stack[-1].children.append(data)
 
-    def raw(self, node, scripts=False):
+    def raw(self, node, scripts=False, *, visual=False):
         if node.tag in {'script','style','noscript','template','head'} and not scripts:
             return ''
-        if not scripts and not self.visible(node): return ''
-        cache = (node, scripts)
+        if not scripts and not self.visible(node, visual=visual): return ''
+        cache = (node, scripts, visual)
         if cache not in self._texts:
-            self._texts[cache] = ' '.join(self.raw(c, scripts) if isinstance(c, Node) else c for c in node.children)
+            self._texts[cache] = ' '.join(self.raw(c, scripts, visual=visual) if isinstance(c, Node) else c for c in node.children)
         return self._texts[cache]
 
-    def visible(self, node):
+    def visible(self, node, *, visual=False):
         for current in self.ancestors(node):
             attrs=current.attrs
             if current.tag in {'script','style','noscript','template'}: return False
-            if 'hidden' in attrs or key(attrs.get('aria-hidden'))=='true': return False
+            if 'hidden' in attrs or (not visual and key(attrs.get('aria-hidden')) == 'true'): return False
             if re.search(r'display:none|visibility:hidden',key(attrs.get('style',''))): return False
         return True
 
@@ -491,7 +491,9 @@ class EvidencePage(HTMLParser):
         context = headings + clause
         # An explicit subject takes priority over an adjacent graphic, even
         # when that graphic happens to have its own photo or logo caption.
-        if any(alias in context for alias in self._aliases):
+        # The grammatical subject can be an exception or just an example.
+        # Check the scope of the predicate before binding it to a guest.
+        if _broader_scope(context) or any(alias in context for alias in self._aliases):
             return False
         cut = re.fullmatch(r'別カット([a-z]|[0-9]{1,3})', label)
         if cut and owner.tag == 'figure' and clause.startswith(('この'+cut[1]+'カットは',
@@ -532,15 +534,26 @@ class EvidencePage(HTMLParser):
 
     def _attribute_restriction(self, parents):
         """Alt text and accessibility labels may veto, but never establish a grant."""
+        seen = set()
         for node in self.nodes:
-            if not any(attr in node.attrs for attr in ('alt', 'title', 'aria-label')):
+            values = [node.attrs[k] for k in ('alt', 'title', 'aria-label') if node.attrs.get(k)]
+            aria = key(node.attrs.get('aria-hidden')) == 'true'
+            if not (values or aria) or not self.visible(node, visual=True):
                 continue
-            if not self.visible(node) or any(n.tag == 'head' for n in self.ancestors(node)):
+            if any(n.tag == 'head' for n in self.ancestors(node)):
                 continue
+            # aria-hidden affects accessibility, not paint. Recover the
+            # surrounding sentence even if only the verb was marked hidden.
+            # This extra text can veto, never supply the positive permission.
+            if aria:
+                block = next((n for n in self.ancestors(node) if n.tag in BLOCKS), node)
+                if block not in seen:
+                    seen.add(block)
+                    values.append(self.raw(block, visual=True))
             owner = next((n for n in self.ancestors(node) if n in self._assets), None)
             headings = ''.join(key(self.raw(h)) for h in node.headings)
-            for attr in ('alt', 'title', 'aria-label'):
-                for clause in _clauses(key(node.attrs.get(attr))):
+            for value in values:
+                for clause in _clauses(key(value)):
                     if (not restricted(clause) or _unrelated_notice(clause)
                             or PERMISSION.fullmatch(clause.replace('、', ''))):
                         continue
@@ -747,6 +760,14 @@ def _mentions_photos(text):
     return bool(re.search(PHOTO+r'|写真|画像|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
 
 
+def _broader_scope(text):
+    """A caption may explicitly apply outside its own material card."""
+    return bool(re.search(
+        r'以外|除(?:く|き|い|外)|含(?:む|め|ま)|はじめ|問わず|に限らず|だけでなく|のみならず|'
+        r'どの.{0,20}も|いずれの|すべての|その他の|ほかの|全ての|'
+        r'except|excluding|otherthan|including|notlimitedto|apartfrom', text))
+
+
 def _other_only(text):
     return (bool(re.search(OTHER, text)) and not _mentions_photos(text)
             and not _EN_IMAGE.search(text))
@@ -755,7 +776,8 @@ def _other_only(text):
 def _exclusive_material(text):
     # A limitation *to* a logo or an exemption *for* a logo both affect
     # other materials. Only a statement about the logo alone is independent.
-    if re.fullmatch(r'(?:この|本)?ロゴ(?:だけ|のみ)(?:は|に限り|については)(?:事前)?(?:申請|連絡|相談|承諾)が必要(?:です)?', text):
+    if re.fullmatch(r'(?:この|本)?ロゴ(?:だけ|のみ|に限り)(?:は|に限り|については)?、?'
+                    r'(?:事前の?)?(?:申請|連絡|相談|承諾)が必要(?:です)?', text):
         return False
     return bool(re.search(
         OTHER + r'(?:だけ|のみ|に限|以外|を除|は除)|'
@@ -767,7 +789,7 @@ def _unrelated_notice(text):
     # A complete ticket-sales announcement (including press admissions)
     # is independent of press-photo licensing. Never consume a suffix.
     if re.fullmatch(
-            r'(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)(?:を|は|が)?'
+            r'(?:(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)|整理券の?(?:配布|配付|受付))(?:を|は|が)?'
             r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
             r'(?:press|advance|general)?ticketsales(?:have|has|are|were)?(?:ended|closed|stopped|cancelled|canceled)\.?',
             text):
@@ -866,6 +888,8 @@ _RIGHTS_AXES = {
     'withdrawal': re.compile(
         r'前言|訂正|変更後|新たな規定|新方針|反故|取り決め|取決め|取りやめ|なかったこと|なかった事|取り消し|見合わせ|'
         r'(?:今後|以後|本日|ただ今|当面).{0,20}(?:中止|休止|停止|見送|終了|撤回)|'
+        r'(?:stop|cease|discontinue|suspend)(?:all|any|further)?(?:using|usage|use|posting|publishing|distribution|sharing)'
+        r'.{0,48}(?:portraits?|photos?|pictures?|images?|materials?|likeness)|'
         r'revok|revocat|rescinded|withdrawn|withdrawal|permissioncancel|newpolicy|supersed|prohibit|forbidden'),
     'instruction': re.compile(
         r'載せ(?:ない|ません|る際)|載せること|載せられ|載せては|掲載先|'

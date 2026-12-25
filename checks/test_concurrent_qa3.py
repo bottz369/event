@@ -12,7 +12,7 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import sessionmaker
 
-from checks.image_fixture import preview_pair
+from checks.image_fixture import preview_pair, sample_png
 from checks.test_artist_automation import database_mock, offline, photo
 from checks.test_artist_evidence import evidence, page_html
 from checks.test_artist_pg_concurrency import _projects
@@ -240,13 +240,23 @@ class ConcurrentCases:
         pid = save.persist(*args)
         target = production_update.load_target(pid)
 
+        from services import project_previews as previews
+        images = [dict(grid=sample_png(c), tt=sample_png(t))
+                  for c, t in [('orange', 'green'), ('pink', 'purple')]]
+
         def edit(index):
             draft = deepcopy(target['draft'])
             draft.subtitle = f'架空変更{index}'
             rows = deepcopy(target['rows'])
             rows[0].duration = 30 + index
+            # Neither editor can re-publish the previous generation. Race the
+            # two fresh, distinct mock renders against the same DB revision.
+            with pytest.raises(previews.OutputStorageError, match='再生成'):
+                save.persist(draft, rows, args[2], target['revision'], uuid4().hex)
+            draft.flyer_settings[previews.KEY] = previews.snapshot(
+                images[index], draft.settings, draft=draft, rows=rows)
             try:
-                assert save.persist(draft, rows, args[2], target['revision'], uuid4().hex) == pid
+                assert save.persist(draft, rows, images[index], target['revision'], uuid4().hex) == pid
                 return index
             except production_update.ProjectChanged:
                 return None
@@ -257,6 +267,8 @@ class ConcurrentCases:
         current = production_update.load_target(pid)
         assert current['draft'].subtitle == f'架空変更{winner}'
         assert current['rows'][0].duration == 30 + winner
+        assert current['draft'].flyer_settings[previews.KEY]['png_sha256'] == (
+            previews.snapshot(images[winner])['png_sha256'])
         assert save.persist(*args) == pid
         assert production_update.load_target(pid)['revision'] == current['revision']
 

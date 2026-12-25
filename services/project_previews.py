@@ -106,13 +106,10 @@ def _png(source):
 
 
 def render_source(draft, rows):
-    """Inputs of one reviewed pair, independent of final DB and asset allocation."""
+    """Bind all editor inputs, including the selected background and logo IDs."""
     from dataclasses import asdict, is_dataclass
     data = asdict(draft) if is_dataclass(draft) else dict(vars(draft))
-    # Upload assigns asset IDs after review. The session binds the actual
-    # artwork while staging, and the saved fingerprint includes the IDs.
-    data['flyer_settings'] = {k: v for k, v in data.get('flyer_settings', {}).items()
-                              if k not in (KEY, 'bg_id', 'logo_id')}
+    data['flyer_settings'] = {k: v for k, v in data.get('flyer_settings', {}).items() if k != KEY}
     ordered = [asdict(r) if is_dataclass(r) else r for r in rows]
     raw = json.dumps([data, ordered], ensure_ascii=False, sort_keys=True, default=str, allow_nan=False)
     return hashlib.sha256(raw.encode()).hexdigest()
@@ -126,15 +123,74 @@ def package_source(package):
     """Freeze the live draft even for a legacy preview with no render stamp."""
     draft = package['draft']
     return (render_source(draft, package.get('rows', [])),
-            *(draft.flyer_settings.get(k) for k in ('bg_id', 'logo_id')),
             *artwork_source(package.get('background'), package.get('logo')))
 
 
 def require_render_source(draft, rows):
     stamp = draft.flyer_settings.get(KEY)
+    if not isinstance(stamp, dict):
+        return
+    if 'render_source' in stamp:
+        if _intact(stamp) and stamp['render_source'] == render_source(draft, rows):
+            return
+    elif 'project_id' in stamp:
+        # A pre-upgrade saved preview can still be proved against its DB
+        # generation. Never infer a render hash from the caller's edited draft.
+        from services.production_update import load_target
+        if _intact(stamp) and stamp['project_id'] == draft.id and draft.id:
+            saved = load_target(draft.id)
+            if (saved['revision'] == stamp.get('project_source')
+                    and saved['draft'].flyer_settings.get(KEY) == stamp
+                    and render_source(saved['draft'], saved['rows']) == render_source(draft, rows)):
+                return
+    else:
+        return  # Unbound local previews still require PNG and photo verification.
+    raise OutputStorageError('描画後に公演内容が変わりました。画像を再生成してください。')
+
+
+def require_saved_generation(project, draft):
+    """An old saved stamp cannot supersede a newer pair for the same revision."""
+    previous = _object(project.flyer_json or '{}').get(KEY)
+    incoming = draft.flyer_settings.get(KEY)
+    if isinstance(incoming, dict) and 'project_id' in incoming:
+        if incoming != previous or incoming['project_id'] != project.id:
+            raise SourceChanged(_REGENERATE)
+    elif previous is not None and incoming is None:
+        raise SourceChanged(_REGENERATE)
+
+
+def assign_uploaded_artwork(package, kind, asset_id):
+    """Record the ID returned for the exact bytes just uploaded, never a replacement."""
+    draft = package['draft']
+    styles = draft.flyer_settings
+    field = {'logo': 'logo_id', 'background': 'bg_id'}[kind]
+    stamp = styles.get(KEY)
+    if isinstance(stamp, dict) and 'project_id' in stamp:
+        raise OutputStorageError('保存済みの素材が変わりました。画像を再生成してください。')
     if isinstance(stamp, dict) and 'render_source' in stamp:
-        if not _intact(stamp) or stamp['render_source'] != render_source(draft, rows):
-            raise OutputStorageError('描画後に公演内容が変わりました。画像を再生成してください。')
+        rows = package['rows']
+        require_render_source(draft, rows)
+        if (not package.get(kind) or type(asset_id) is not int or asset_id < 1
+                or stamp.get('artwork') != artwork_source(package.get('background'), package.get('logo'))):
+            raise OutputStorageError('背景またはロゴが変わりました。画像を再生成してください。')
+        styles[field] = asset_id
+        updated = {k: v for k, v in stamp.items() if k != 'checksum'}
+        updated['render_source'] = render_source(draft, rows)
+        updated['checksum'] = _digest(updated)
+        styles[KEY] = updated
+    else:
+        styles[field] = asset_id
+
+
+def require_assigned_artwork(package, kind, asset_id):
+    """An existing/retry ID must be the one already associated with this render."""
+    styles = package['draft'].flyer_settings
+    field = {'logo': 'logo_id', 'background': 'bg_id'}[kind]
+    if styles.get(field) == asset_id:
+        return
+    if KEY in styles:
+        raise OutputStorageError('背景またはロゴの登録先が変わりました。再生成してください。')
+    styles[field] = asset_id
 
 
 def prepare_reviewed(draft, rows, images):
@@ -146,6 +202,11 @@ def prepare_reviewed(draft, rows, images):
     if (render_source(draft, rows) != render_source(frozen, ordered)
             or draft.flyer_settings != frozen.flyer_settings):
         raise OutputStorageError('保存中に公演内容が変わりました。画像を再生成してください。')
+    stamp = frozen.flyer_settings.get(KEY)
+    if isinstance(stamp, dict) and 'artwork' in stamp:
+        payload.pop('checksum')
+        payload['artwork'] = stamp['artwork']
+        payload['checksum'] = _digest(payload)
     return frozen, ordered, payload
 
 
@@ -351,9 +412,16 @@ def bind_project(payload, db, project):
             or ('originals' in payload and not payload.get('generation'))
             or type(project_id) is not int or project_id < 1):
         raise OutputStorageError('完成画像と公演を対応付けられません。')
+    from repositories import timetable_repo
+    from services.production_update import fingerprint, restore_draft
     db.flush()
+    rows = timetable_repo.load_rows(db, project_id, strict=True)
     payload['project_id'] = project_id
-    payload['project_source'] = _saved_source(db, project)
+    # Hash persisted rows before restoring transient grid numbers. The
+    # editor stamp must reflect DB normalization, assigned IDs and tokens.
+    payload['project_source'] = fingerprint(project, rows)
+    restored = restore_draft(project, rows)
+    payload['render_source'] = render_source(restored, rows)
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
     return payload

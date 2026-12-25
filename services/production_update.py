@@ -19,6 +19,15 @@ def fingerprint(project, rows):
     return hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def restore_draft(project, rows):
+    """Restore the same editor inputs at publication and when reopening."""
+    from repositories import project_repo
+    draft = project_repo.to_draft(project)
+    seed_grid_no_from_order(rows, draft.grid_settings.get('order', []))
+    seed_grid_hidden_from_settings(rows, draft.grid_settings)
+    return draft
+
+
 def load_target(project_id):
     from database import SessionLocal
     from repositories import project_repo, timetable_repo
@@ -31,9 +40,7 @@ def load_target(project_id):
             raise ValueError(f'画像プロジェクトは「画像プロジェクト: #{project_id}」で編集してください。')
         rows = timetable_repo.load_rows(db, project_id)
         token = fingerprint(project, rows)
-        draft = project_repo.to_draft(project)
-        seed_grid_no_from_order(rows, draft.grid_settings.get('order', []))
-        seed_grid_hidden_from_settings(rows, draft.grid_settings)
+        draft = restore_draft(project, rows)
         return dict(draft=draft, rows=rows, revision=token)
     finally:
         db.close()
@@ -109,6 +116,8 @@ def persist_update(draft, rows, images, expected_revision):
             TimetableProject.id == draft.id).with_for_update().first()
         if project is None or fingerprint(project, timetable_repo.load_rows(db, draft.id)) != expected_revision:
             raise ProjectChanged('更新先が変更されたため保存を止めました。「中止」して、プロジェクト更新から選び直してください。')
+        from services.project_previews import require_saved_generation
+        require_saved_generation(project, draft)
         project_repo.apply_draft(project, draft, rows=rows)
         if not timetable_repo.save_rows(db, draft.id, rows, commit=False):
             raise ValueError('タイムテーブルを更新できませんでした。')

@@ -62,6 +62,8 @@ def persist(draft, rows, images, expected_revision, token):
             )
             if project is None or fingerprint(project, timetable_repo.load_rows(db, copy.id)) != expected_revision:
                 raise ProjectChanged('別の場所でこの案件が変更されています。保存せず停止しました。「案件 #番号」で読み直してください。')
+            from services.project_previews import require_saved_generation
+            require_saved_generation(project, draft)
             creation_token=json.loads(project.settings_json or '{}').get('line_creation_token')
             if creation_token:copy.settings['line_creation_token']=creation_token
             project_repo.apply_draft(project, copy, rows=rows)

@@ -319,6 +319,9 @@ def _render(s):
     s.package=production.render_package(draft,rows,bg,logo,template=template)
     from bot.image_delivery import photo_warnings
     s.package['photo_warnings'] = photo_warnings(draft, s.package)
+    from services.project_previews import require_assigned_artwork
+    for kind, asset_id in reused.items():
+        require_assigned_artwork(s.package, kind, asset_id)
     s.package['asset_ids'].update(reused)
     s.stage='preview'
 
@@ -335,12 +338,15 @@ def _save(s):
         from services import production_update
         if package['draft'].id!=s.target_id:raise ValueError('更新先が一致しません。プロジェクトを選び直してください。')
         production_update.ensure_current(s.target_id,s.baseline['revision'])
-    for kind,key in (('background','bg_id'),('logo','logo_id')):
+    from services.project_previews import assign_uploaded_artwork, require_assigned_artwork
+    for kind in ('background', 'logo'):
         data=package.get(kind)
         if data and kind not in package['asset_ids']:
             asset=asset_service.upload_image_asset(data,kind+'.png',kind,package['draft'].title+' '+kind)
+            assign_uploaded_artwork(package, kind, asset.id)
             package['asset_ids'][kind]=asset.id
-        if kind in package['asset_ids']:package['draft'].flyer_settings[key]=package['asset_ids'][kind]
+        if kind in package['asset_ids']:
+            require_assigned_artwork(package, kind, package['asset_ids'][kind])
     s.uncertain=True  # Set BEFORE inserting, including an unknown network outcome.
     from services.project_previews import OutputStorageError
     try:

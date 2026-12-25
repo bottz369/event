@@ -31,15 +31,22 @@ def _create(expected):
     if not package or state.get('preview_hash')!=expected or state.get('project_id'):
         st.error('最新の完成プレビューを確認してください。');return
     # Resume asset registration on a recoverable failure, without recreating saved assets.
-    for kind,key in (('background','bg_id'),('logo','logo_id')):
+    from services.project_previews import assign_uploaded_artwork, require_assigned_artwork
+    for kind in ('background', 'logo'):
         data=package.get(kind)
         if data and kind not in package['asset_ids']:
             try:
                 asset=asset_service.upload_image_asset(data,kind+'.png',kind,package['draft'].title+' '+('背景' if kind=='background' else 'ロゴ'))
+                assign_uploaded_artwork(package, kind, asset.id)
                 package['asset_ids'][kind]=asset.id
             except ValueError as exc:
                 st.error(str(exc));return
-        if kind in package['asset_ids']:package['draft'].flyer_settings[key]=package['asset_ids'][kind]
+        if kind in package['asset_ids']:
+            try:
+                require_assigned_artwork(package, kind, package['asset_ids'][kind])
+            except ValueError as exc:
+                st.error(str(exc))
+                return
     from services.project_previews import OutputStorageError
     try:
         new_id=production.persist_new_project(package['draft'],package['rows'],images=package['images'])

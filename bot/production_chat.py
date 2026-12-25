@@ -17,7 +17,7 @@ from services.artist_evidence import VERSION as EVIDENCE_VERSION
 
 # Earlier local drafts have no authenticated input stamp. Require a fresh
 # render once without invalidating the artist records in saved projects.
-IMAGE_VALIDATOR = f'{EVIDENCE_VERSION}:render-v1'
+IMAGE_VALIDATOR = f'{EVIDENCE_VERSION}:render-v2'
 
 LOCK = threading.RLock()
 WORK = threading.Lock()
@@ -480,7 +480,7 @@ def _save(state, user, config):
     for kind, key in (('background','bg_id'), ('logo','logo_id')):
         if current.get(kind) and not current['draft'].flyer_settings.get(key):
             asset = asset_service.upload_image_asset(current[kind], kind+'.png', kind, current['draft'].title+' '+kind)
-            current['draft'].flyer_settings[key] = asset.id
+            project_previews.assign_uploaded_artwork(current, kind, asset.id)
             _checkpoint(user, config, state)
     if not state['save_token']:
         state['save_token'] = uuid.uuid4().hex
