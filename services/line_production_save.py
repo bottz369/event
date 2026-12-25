@@ -68,7 +68,7 @@ def persist(draft, rows, images, expected_revision, token):
             timetable_repo.reconcile_rows(db, copy.id, rows)
         # Only the reviewed pair for this ID may replace the last preview.
         flyer = json.loads(project.flyer_json)
-        flyer[KEY] = bind_project(payload, project.id)
+        flyer[KEY] = bind_project(payload, db, project)
         project.flyer_json = json.dumps(flyer, ensure_ascii=False)
         require_current(payload, draft.settings, db=db)
         project_id = project.id

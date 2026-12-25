@@ -288,14 +288,24 @@ def prepare_for_settings(images, settings, rendered=None):
     return prepare(images, settings)
 
 
-def bind_project(payload, project_id):
-    """Bind a fresh public pair inside the insert/update transaction, once the ID exists."""
-    if not payload.get('originals'):
-        return payload
-    if (not _intact(payload) or 'project_id' in payload or not payload.get('generation')
+def _saved_source(db, project):
+    """Use the same full source as private delivery. Never hash a failed read as zero rows."""
+    from repositories import timetable_repo
+    from services.production_update import fingerprint
+    rows = timetable_repo.load_rows(db, project.id, strict=True)
+    return fingerprint(project, rows)
+
+
+def bind_project(payload, db, project):
+    """Stamp the actual project and rows in the transaction publishing this pair."""
+    project_id = project.id
+    if (not _intact(payload) or 'project_id' in payload
+            or ('originals' in payload and not payload.get('generation'))
             or type(project_id) is not int or project_id < 1):
         raise OutputStorageError('完成画像と公演を対応付けられません。')
+    db.flush()
     payload['project_id'] = project_id
+    payload['project_source'] = _saved_source(db, project)
     payload.pop('checksum')
     payload['checksum'] = _digest(payload)
     return payload
@@ -311,7 +321,9 @@ def _still_saved(payload, project_id, settings):
         saved = _object(row.settings_json or '{}')
         if _legacy(payload):
             return _manual_history(saved) and saved == _object(settings)
-        return payload['provenance'] == source_signature(saved)
+        return (payload.get('project_id') == project_id
+                and payload.get('project_source') == _saved_source(db, row)
+                and payload['provenance'] == source_signature(saved))
 
 
 def _checked_links(payload, project_id, settings, images):
@@ -334,6 +346,7 @@ def _checked_links(payload, project_id, settings, images):
                        or payload.get('project_id') != project_id):
         return {}
     links = {}
+    verified = []
     for kind, path in files.items():
         match = re.fullmatch(r'project_outputs/([a-f0-9]{64})/' + kind + r'\.png', path)
         if not match or not legacy and match[1] != payload['png_sha256'][kind]:
@@ -344,11 +357,18 @@ def _checked_links(payload, project_id, settings, images):
                 or hashlib.sha256(blob).hexdigest() != match[1]
                 or thumbnail(_png(blob)) != payload['images'][kind]):
             return {}
+        verified.append((path, url, match[1]))
         links[kind] = url + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
     if not legacy and payload['provenance']['evidence']:
         # The rights may have changed while either object was in flight.
         from services.project_media import photos_current
         if not photos_current(payload['provenance']['photos'], _object(settings).get(artist_automation.META)):
+            return {}
+    # A storage object can disappear or change while we read its partner
+    # or revalidate licensing. Recheck the pair in reverse order, then
+    # compare the DB source after all storage requests have finished.
+    for path, url, expected in reversed(verified):
+        if hashlib.sha256(read_back(path, url)).hexdigest() != expected:
             return {}
     return links if _still_saved(payload, project_id, settings) else {}
 
@@ -363,6 +383,13 @@ def preview_card(value, project_id, settings, *, defer=False):
     payload, status = _authorized(value, settings, defer=defer)
     images = _decode(payload)
     links = {}
+    if 'originals' not in payload and 'project_id' in payload:
+        try:
+            if type(project_id) is not int or not _still_saved(payload, project_id, settings):
+                return dict(images={}, downloads={}, preview_status='held')
+        except Exception:
+            _LOG.warning('Preview source verification failed')
+            return dict(images={}, downloads={}, preview_status='held')
     if 'originals' in payload:
         if defer:
             return dict(images={}, downloads={}, preview_status='check')
@@ -399,7 +426,7 @@ def delivery_source(project_id):
         project = project_repo.get_project(db, project_id)
         if project is None:
             raise SourceChanged('対象の公演を確認できません。')
-        rows = timetable_repo.load_rows(db, project_id)
+        rows = timetable_repo.load_rows(db, project_id, strict=True)
         settings = _DeliverySettings(_object(project.settings_json or '{}'))
         from services.free_flyer import KEY as free_key
         from models.event_format import options
@@ -411,8 +438,7 @@ def delivery_source(project_id):
 def save(project_id, images, expected_revision=None, *, settings=None, expected_source=None, staged=False):
     """Atomically publish thumbnails + both stored originals after saved-project rendering."""
     from database import SessionLocal
-    from repositories import project_repo, timetable_repo
-    from services.production_update import fingerprint
+    from repositories import project_repo
     db = SessionLocal()
     try:
         project = project_repo.get_project(db, project_id)
@@ -421,8 +447,6 @@ def save(project_id, images, expected_revision=None, *, settings=None, expected_
             raise ValueError(changed)
         if project is None:
             return False
-        if expected_source and fingerprint(project, timetable_repo.load_rows(db, project_id)) != expected_source:
-            raise SourceChanged(changed)
         raw = getattr(project, 'settings_json', None)
         try:
             saved = _object(raw if raw is not None else {})
@@ -430,6 +454,9 @@ def save(project_id, images, expected_revision=None, *, settings=None, expected_
             raise OutputStorageError('保存済みの素材情報を確認できないため、画像を保管できません。') from exc
         if settings is not None and source_signature(settings) != source_signature(saved):
             raise ValueError(changed)
+        before = _saved_source(db, project)
+        if expected_source and before != expected_source:
+            raise SourceChanged(changed)
         # Release the read transaction during verification and immutable uploads.
         db.rollback()
         # This path publishes a fresh DB render, not a cached production package.
@@ -443,10 +470,10 @@ def save(project_id, images, expected_revision=None, *, settings=None, expected_
         if (getattr(project, 'settings_json', None) != raw
                 or expected_revision is not None and revision(project) != expected_revision):
             raise ValueError(changed)
-        if expected_source and fingerprint(project, timetable_repo.load_rows(db, project_id)) != expected_source:
-            raise SourceChanged(changed)
         data = json.loads(project.flyer_json or '{}')
-        data[KEY] = bind_project(payload, project_id)
+        data[KEY] = bind_project(payload, db, project)
+        if payload['project_source'] != before:
+            raise SourceChanged(changed)
         project.flyer_json = json.dumps(data, ensure_ascii=False)
         require_current(payload, saved, db=db)
         db.commit()

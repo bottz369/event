@@ -61,7 +61,7 @@ def test_existing_update_is_one_transaction_with_prepared_image_pair(monkeypatch
     from services import production_update as update,project_previews
     from repositories import project_repo,timetable_repo
     draft,rows=sample();draft.id=49
-    project=SimpleNamespace(flyer_json='{}')
+    project=database.TimetableProject(id=49,flyer_json='{}')
     db=Mock();db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value=project
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
     from checks.image_fixture import sample_png
@@ -86,7 +86,7 @@ def test_failed_update_never_leaves_a_partial_commit(monkeypatch,failure):
     from services import production_update as update,project_previews
     from repositories import project_repo,timetable_repo
     draft,rows=sample();draft.id=49
-    project=SimpleNamespace(flyer_json='{}')
+    project=database.TimetableProject(id=49,flyer_json='{}')
     db=Mock();db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value=project
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
     from checks.image_fixture import sample_png

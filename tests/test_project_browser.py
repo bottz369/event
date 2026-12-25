@@ -36,7 +36,9 @@ def test_snapshot_is_small_watermarked_and_never_mutates_export():
 def test_thumbnail_save_merges_only_metadata_and_closes_session(monkeypatch):
     import database
     from repositories import project_repo
-    row=SimpleNamespace(flyer_json=json.dumps({'logo_scale':1.17,'_other':{'a':1}}))
+    from repositories import timetable_repo
+    monkeypatch.setattr(timetable_repo, 'load_rows', lambda *args, **kwargs: [])
+    row=database.TimetableProject(id=49, flyer_json=json.dumps({'logo_scale':1.17,'_other':{'a':1}}))
     db=Mock();monkeypatch.setattr(database,'SessionLocal',lambda:db)
     monkeypatch.setattr(database,'upload_image_to_supabase',lambda data,name:name)
     monkeypatch.setattr(project_repo,'get_project',lambda db,pid:row if pid==49 else None)
@@ -90,9 +92,12 @@ def test_originals_keep_exact_png_bytes_and_download_without_generation(monkeypa
     monkeypatch.setattr(database,'get_image_url',lambda path:'https://example.test/'+path)
     from contextlib import nullcontext
     from services import output_integrity
-    previews.bind_project(payload,49)
-    row=SimpleNamespace(flyer_json=json.dumps({previews.KEY:payload}), settings_json='{}')
+    from repositories import timetable_repo
+    monkeypatch.setattr(timetable_repo, 'load_rows', lambda *args, **kwargs: [])
+    row=database.TimetableProject(id=49, flyer_json='{}', settings_json='{}')
     db=Mock()
+    previews.bind_project(payload,db,row)
+    row.flyer_json=json.dumps({previews.KEY:payload})
     db.get.return_value=row
     monkeypatch.setattr(database,'SessionLocal',lambda:nullcontext(db))
     monkeypatch.setattr(output_integrity.requests,'get',lambda url,**kw:
@@ -105,6 +110,9 @@ def test_originals_keep_exact_png_bytes_and_download_without_generation(monkeypa
 def test_original_upload_failure_never_publishes_partial_pair(monkeypatch):
     import database,pytest
     db=Mock();monkeypatch.setattr(database,'SessionLocal',lambda:db)
+    from repositories import project_repo, timetable_repo
+    monkeypatch.setattr(timetable_repo, 'load_rows', lambda *args, **kwargs: [])
+    monkeypatch.setattr(project_repo, 'get_project', lambda *args: database.TimetableProject(id=49))
     upload=Mock(side_effect=['stored',None]);monkeypatch.setattr(database,'upload_image_to_supabase',upload)
     with pytest.raises(ValueError,match='保管'):
         previews.save(49,{k:Image.new('RGB',(1080,1350),'navy') for k in ('grid','tt')})

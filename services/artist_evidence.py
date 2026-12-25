@@ -41,7 +41,8 @@ REFERS_TO_GRANT = re.compile(
     r'(?:許可|許諾|承諾|案内|ご案内|条件|規定)|(?:上記|前述|上述)(?:は|の対象)|'
     r'(?:従来|先ほど|先程|これまで|当初|先|前回|先日|以前|上記|前記|前述|先般)の?'
     r'(?:ok|了解|了承|合意|取り決め|取決め|許可|許諾|承諾|承認|方針|お知らせ|内容)|'
-    r'(?:earlier|prior|previous|above|original)(?:permission|licen[cs]e|consent|approval|terms|policy)')
+    r'(?:earlier|prior|previous|above|original)(?:permission|licen[cs]e|consent|approval|terms|policy)|'
+    r'(?:permission|licen[cs]e|consent|approval|terms|policy)above')
 CAPTION = re.compile(r'(?:(?:この|こちらの|掲載|上記の)?(?:'+PHOTO+r'|写真|画像)(?:は|:))?'
                      + PHOTO_REF.pattern + r'(?:です)?')
 PHOTO_SECTION = (r'(?:現(?:在|行|体制|メンバー)|新体制|最新|公式|集合|グループ|アーティスト|所属|写真|画像|'
@@ -473,6 +474,54 @@ class EvidencePage(HTMLParser):
     def _card(self, node):
         return next((p for p in self.ancestors(node) if p.tag in SCOPES), self.root)
 
+    def _separate_material(self, owner, headings, clause):
+        """An image is not a scope boundary unless it identifies a different asset."""
+        if owner is None or len(self._assets[owner]) != 1:
+            return False
+        url, = self._assets[owner]
+        if len(self.images[url]) != 1:
+            return False
+        asset = self.images[url][0]
+        if (owner.tag in {'footer', 'header', 'aside'} or asset.attrs.get('role') in ('presentation', 'none')
+                or asset.attrs.get('aria-hidden') == 'true'):
+            return False
+        raw_label = asset.attrs.get('alt') or asset.attrs.get('title') or ''
+        label = key(raw_label)
+        context = headings + clause
+        # An explicit subject takes priority over an adjacent graphic, even
+        # when that graphic happens to have its own photo or logo caption.
+        if any(alias in context for alias in self._aliases):
+            return False
+        cut = re.fullmatch(r'別カット([a-z]|[0-9]{1,3})', label)
+        if cut and owner.tag == 'figure' and clause.startswith(('この'+cut[1]+'カットは',
+                                                               '別カット'+cut[1]+'は')):
+            return not (_mentions_photos(clause) or REFERS_TO_GRANT.search(clause))
+        if _other_only(label):
+            # A logo inside a news box is not the subject of an unqualified
+            # withdrawal. A dedicated logo figure may have local instructions.
+            return (owner.tag == 'figure' and not _mentions_photos(context)
+                    and not _rights_axes(context) & {'channel', 'asset', 'purpose', 'withdrawal'}
+                    and not REFERS_TO_GRANT.search(context) and not _exclusive_material(context))
+        if _mentions_photos(label) and re.search(OLD, headings):
+            return not REFERS_TO_GRANT.search(clause)
+        # Do not allow generic labels such as "photo", "notice" or "icon"
+        # to quarantine restrictions. An independently labelled guest photo
+        # owns its local caption, including a withdrawal for that photo.
+        subject = re.fullmatch(r'(.{1,120}?)[:・_/-]?(?:の)?' + PHOTO, label)
+        if not subject or re.fullmatch(PHOTO, label):
+            return False
+        if any(alias in label for alias in self._aliases):
+            # A material identifier belongs to its own figure, not to all
+            # photos of this artist. Unqualified prohibitions still apply.
+            return owner.tag == 'figure' and bool(PHOTO_REF.match(clause))
+        if re.search(r'お知らせ|告知|アイコン|icon|news|notice|banner|バナー', subject[1]):
+            return False
+        if re.fullmatch(r'(?:公式|最新|現在|この|掲載|配布用|集合|グループ|アーティスト)+', subject[1]):
+            return False
+        # A separated name or an explicit reference to it is needed. Merely
+        # ending a description with "photo" cannot establish a second artist.
+        return subject[1] in clause or bool(re.search(r'[\s:・_/-]'+PHOTO+r'$', raw_label.strip(), re.I))
+
     def _photo_statements(self, image, parents):
         """Resolve scope before interpreting text. A footer logo cannot own site terms."""
         card = self._card(image)
@@ -493,23 +542,21 @@ class EvidencePage(HTMLParser):
             for clause in _clauses(block.text):
                 context = headings + clause
                 refers_back = REFERS_TO_GRANT.search(context)
-                # Back-references in another figure belong to that figure.
-                # Explicit site terms and footer notices still cross cards.
+                # Scope the text, not merely the nearest <img>. Page-wide
+                # terms and notices naming this act cross all card boundaries.
                 if owner not in parents and not re.search(GLOBAL_TERMS, context):
-                    # An image in site chrome does not own licensing text.
-                    site_notice = (footer or notice) and (
-                        _mentions_photos(context) or _rights_axes(context) or restricted(clause, headings))
-                    if not refers_back and not site_notice:
+                    if self._separate_material(owner, headings, clause):
                         continue
-                    if not footer and owner is not None and owner.tag == 'figure' and any(
-                            _mentions_photos(self.links[url]) for url in self._assets[owner]):
+                    if not (refers_back or _mentions_photos(context) or _rights_axes(context)
+                            or restricted(clause, headings) or notice):
                         continue
                 # Rights notices may follow an unrelated heading. Cross-asset
                 # restrictions are never excluded just because a logo is nearby.
                 if _other_only(clause) and not _exclusive_material(clause) and not refers_back:
                     continue
                 if (_other_only(headings) and not _mentions_photos(clause) and not refers_back
-                        and not _EN_IMAGE.search(clause) and not (footer and _rights_axes(clause))
+                        and not _rights_axes(clause) & {'channel', 'asset', 'withdrawal', 'purpose'}
+                        and not (footer and _rights_axes(clause))
                         and not _exclusive_material(clause) and not re.search(GLOBAL_TERMS, clause)):
                     continue
                 if _unrelated_notice(clause):
@@ -682,6 +729,14 @@ def _exclusive_material(text):
 
 def _unrelated_notice(text):
     """Ignore event access rules only when the statement has no media/rights subject."""
+    # A complete ticket-sales announcement (including press admissions)
+    # is independent of press-photo licensing. Never consume a suffix.
+    if re.fullmatch(
+            r'(?:前売り?券|当日券|入場券|チケット)の?(?:販売|受付|予約)(?:を|は|が)?'
+            r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
+            r'(?:press|advance|general)?ticketsales(?:have|has|are|were)?(?:ended|closed|stopped|cancelled|canceled)\.?',
+            text):
+        return True
     if (_mentions_photos(text) or MEDIA_USE.search(text) or REFERS_TO_GRANT.search(text)
             or _rights_axes(text) - {'condition', 'validity'}):
         return False

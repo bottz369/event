@@ -208,9 +208,10 @@ def regenerate_flyer_preview(project_id):
             if source is None or stamp != project_previews.source_signature(draft.settings):
                 raise ValueError('グリッドとタイムテーブルを再生成してください。')
             validate_output(source)
+        source_before, _ = project_previews.delivery_source(project_id)
         _generate_preview(proj)
         images = {k: st.session_state.get(f'flyer_result_{k}') for k in ('grid', 'tt')}
-        preview = project_previews.save(project_id, images, settings=draft.settings)
+        preview = project_previews.save(project_id, images, settings=draft.settings, expected_source=source_before)
         if not preview:
             raise ValueError('保存先のプロジェクトが見つかりません。')
     except Exception as e:

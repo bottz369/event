@@ -113,7 +113,7 @@ def persist_update(draft, rows, images, expected_revision):
         if not timetable_repo.save_rows(db, draft.id, rows, commit=False):
             raise ValueError('タイムテーブルを更新できませんでした。')
         flyer = json.loads(project.flyer_json or '{}')
-        flyer[PREVIEW_KEY] = bind_project(payload, draft.id)
+        flyer[PREVIEW_KEY] = bind_project(payload, db, project)
         project.flyer_json = json.dumps(flyer, ensure_ascii=False)
         require_current(payload, draft.settings, db=db)
         db.commit()

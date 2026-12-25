@@ -381,11 +381,10 @@ def persist_new_project(draft,rows,images=None):
         if images is not None:
             import json
             from services.project_previews import bind_project, require_current
-            preview = bind_project(draft.flyer_settings[PREVIEW_KEY], project.id)
-            if preview.get('originals'):
-                flyer = json.loads(project.flyer_json)
-                flyer[PREVIEW_KEY] = preview
-                project.flyer_json = json.dumps(flyer, ensure_ascii=False)
+            preview = bind_project(draft.flyer_settings[PREVIEW_KEY], db, project)
+            flyer = json.loads(project.flyer_json)
+            flyer[PREVIEW_KEY] = preview
+            project.flyer_json = json.dumps(flyer, ensure_ascii=False)
             require_current(preview, draft.settings, db=db)
         db.commit()
         return project.id

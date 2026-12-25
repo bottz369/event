@@ -19,7 +19,7 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 
-def load_rows(db: Session, project_id: int) -> List[TimetableRowDraft]:
+def load_rows(db: Session, project_id: int, *, strict: bool = False) -> List[TimetableRowDraft]:
     """
     指定プロジェクトの行データをドラフトのリストとして返す。
 
@@ -27,7 +27,7 @@ def load_rows(db: Session, project_id: int) -> List[TimetableRowDraft]:
       1. timetable_rows テーブル(正)
       2. projects_v4.data_json (旧データのフォールバック・読み込みのみ)
 
-    どちらも無ければ空リスト。
+    どちらも無ければ空リスト。strict=True の場合、取得障害を空の公演と区別する。
     """
     if project_id is None:
         return []
@@ -40,6 +40,8 @@ def load_rows(db: Session, project_id: int) -> List[TimetableRowDraft]:
             .all()
         )
     except Exception as e:
+        if strict:
+            raise
         logger.error(f"load_rows: timetable_rows query failed: {e}", exc_info=True)
         rows = []
 
@@ -70,6 +72,8 @@ def load_rows(db: Session, project_id: int) -> List[TimetableRowDraft]:
                 )
                 return [TimetableRowDraft.from_dict(d) for d in data if isinstance(d, dict)]
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"load_rows: legacy data_json parse failed: {e}", exc_info=True)
 
     return []

@@ -194,10 +194,13 @@ def test_check_just_before_commit_aborts_without_uncertain_save_message(monkeypa
     project, rows = draft(1)
     db = Mock()
     monkeypatch.setattr(database, 'SessionLocal', lambda: db)
-    monkeypatch.setattr(project_repo, 'stage_new_draft', lambda *args: SimpleNamespace(id=1))
+    row = database.TimetableProject(id=1, flyer_json='{}', event_date='2025-01-11')
+    monkeypatch.setattr(project_repo, 'stage_new_draft', lambda *args: row)
+    monkeypatch.setattr(timetable_repo, 'load_rows', Mock(return_value=rows))
     staged = Mock()
     monkeypatch.setattr(timetable_repo, 'add_new_project_rows', staged)
-    stamp = {'version': 2}
+    from checks.image_fixture import sample_png
+    stamp = previews.snapshot({'grid': sample_png(), 'tt': sample_png()}, project.settings)
     monkeypatch.setattr(previews, 'prepare_for_settings', lambda *args: stamp)
     reject = Mock(side_effect=previews.OutputStorageError('再生成してください'))
     monkeypatch.setattr(previews, 'require_current', reject)

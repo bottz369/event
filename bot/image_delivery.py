@@ -139,8 +139,9 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
             raise DeliveryHeld(RECHECK)
         check_local()
 
-    def readback():
-        for role, proof in expected.items():
+    def readback(*, reverse=False):
+        items = expected.items()
+        for role, proof in (reversed(items) if reverse else items):
             raw = (ticket.read(role) if ticket else
                    transport.read_generated_png(urls[role], project_id, names[role]))
             if not proof.matches(raw):
@@ -197,6 +198,9 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
                     return False
             else:
                 readback()
+                # A later read can invalidate an earlier original or thumbnail.
+                # Verify the whole outgoing generation again before release.
+                readback(reverse=True)
             check_live()
             return ticket is None or ticket.current()
 

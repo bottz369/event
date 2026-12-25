@@ -54,8 +54,12 @@ def storage(monkeypatch, database_mock):
 
 def save_fixture(db_module, flyer, settings):
     with db_module.SessionLocal() as db:
-        db.add(db_module.TimetableProject(id=1, title='架空公演', event_date=date(2025, 1, 11),
-                                          flyer_json=json.dumps(flyer), settings_json=json.dumps(settings)))
+        row = db_module.TimetableProject(id=1, title='架空公演', event_date=date(2025, 1, 11),
+                                         flyer_json=json.dumps(flyer), settings_json=json.dumps(settings))
+        db.add(row)
+        if not pp._legacy(flyer[pp.KEY]):
+            pp.bind_project(flyer[pp.KEY], db, row)
+            row.flyer_json = json.dumps(flyer)
         db.commit()
 
 
@@ -116,7 +120,7 @@ def test_stamped_manual_photo_ignores_unrelated_research_and_upgrades(monkeypatc
     check = Mock(side_effect=AssertionError('manual photos have no automatic source to recheck'))
     monkeypatch.setattr(auto, 'render_evidence_current', check)
     assert pp.rendered_matches(PAIR, settings, None)
-    saved = {pp.KEY: pp.bind_project(pp.prepare_for_settings(PAIR, settings), 1)}
+    saved = {pp.KEY: pp.prepare_for_settings(PAIR, settings)}
     save_fixture(database_mock, saved, settings)
     monkeypatch.setattr(web, 'VERSION', web.VERSION + 1)
     assert set(pp.downloads(saved, 1, settings)) == set(PAIR)
@@ -155,7 +159,7 @@ def test_cached_pair_cannot_be_relabelled(monkeypatch, database_mock, verified, 
 def test_saved_artifact_is_bound_to_current_sources_and_exact_files(monkeypatch, storage, verified, change, database_mock):
     settings, source = verified
     payload = pp.prepare_for_settings(PAIR, settings, pp.snapshot(PAIR, settings))
-    saved = {pp.KEY: pp.bind_project(payload, 1)}
+    saved = {pp.KEY: payload}
     save_fixture(database_mock, saved, settings)
     assert payload['provenance']['validator'] == web.VERSION
     assert NAME in payload['provenance']['evidence']

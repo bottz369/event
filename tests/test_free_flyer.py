@@ -91,15 +91,16 @@ def test_blob_paths_are_not_arbitrary_network_or_storage_paths(path):
 
 def test_save_is_atomic_and_conflict_never_overwrites(monkeypatch):
     import database
-    from repositories import project_repo,asset_repo
+    from repositories import project_repo,asset_repo,timetable_repo
+    monkeypatch.setattr(timetable_repo, "load_rows", Mock(return_value=[]))
     from services import project_previews
-    d=document();project=SimpleNamespace(id=55,flyer_json=json.dumps({ff.KEY:d}),title='Tour')
+    d=document();project=database.TimetableProject(id=55,flyer_json=json.dumps({ff.KEY:d}),title='Tour')
     db=Mock();db.bind.dialect.name='sqlite'
     db.query.return_value.filter.return_value.with_for_update.return_value.first.return_value=project
     db.query.return_value.filter.return_value.first.return_value=True
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
     monkeypatch.setattr(ff,'get_image',lambda _:png())
-    monkeypatch.setattr(project_previews,'prepare',lambda _:dict(images={},originals={}))
+    monkeypatch.setattr(project_previews,'prepare',project_previews.snapshot)
     changed=deepcopy(d);changed['title']='New'
     assert ff.save(changed,55,ff.fingerprint(d))==55
     db.commit.assert_called_once()
@@ -122,14 +123,15 @@ def test_new_save_deduplicates_same_draft_key(monkeypatch):
 
 def test_new_project_and_shared_assets_share_one_commit(monkeypatch):
     import database
-    from repositories import project_repo,asset_repo
+    from repositories import project_repo,asset_repo,timetable_repo
+    monkeypatch.setattr(timetable_repo, "load_rows", Mock(return_value=[]))
     from services import project_previews
     d=document();db=Mock();db.bind.dialect.name='sqlite'
     db.query.return_value.filter.return_value.all.return_value=[]
     db.query.return_value.filter.return_value.first.return_value=None
     monkeypatch.setattr(database,'SessionLocal',lambda:db)
-    monkeypatch.setattr(ff,'get_image',lambda _:png());monkeypatch.setattr(project_previews,'prepare',lambda _: {})
-    project=SimpleNamespace(id=55,flyer_json='{}',title='')
+    monkeypatch.setattr(ff,'get_image',lambda _:png());monkeypatch.setattr(project_previews,'prepare',project_previews.snapshot)
+    project=database.TimetableProject(id=55,flyer_json='{}',title='')
     stage=Mock(return_value=project);assets=Mock()
     monkeypatch.setattr(project_repo,'stage_new_draft',stage);monkeypatch.setattr(asset_repo,'add_image_asset',assets)
     assert ff.save(d)==55
