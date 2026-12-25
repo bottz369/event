@@ -568,6 +568,8 @@ def upload_generated_png(png: bytes, project_id: int, variant: str, now: Optiona
 
     filename = "generated/%d/flyer_%s.png" % (int(project_id), variant)
     try:
+        from services.image_quality import validate_output
+        validate_output(png)
         saved = upload_image_to_supabase(_NamedBytesIO(png, "flyer_%s.png" % variant), filename)
         if not saved:
             logger.warning("generated image upload failed: %s", filename)
@@ -577,7 +579,7 @@ def upload_generated_png(png: bytes, project_id: int, variant: str, now: Optiona
             logger.warning("generated image url not available: %s", filename)
             return None
     except Exception as e:
-        logger.warning("generated image upload error: %s: %s", type(e).__name__, e)
+        logger.warning("generated image validation/upload failed: %s", type(e).__name__)
         return None
     stamp = int(now if now is not None else time.time())
     sep = "&" if "?" in url else "?"
@@ -1169,14 +1171,19 @@ def _create_and_reply(draft_id: str, reply_token: str, config: BotConfig,
         data.pop("_research_settings", None)
         automatic = (owner and _is_owner(owner, config) and auto.enabled()
                      and overwrite_project_id is None and auto.META in data)
+        # The duplicate prompt only carries a draft id. Persist the decision
+        # itself, including its origin, even if the inferred value was identical.
+        selected = event_type in auto.LABEL
+        if selected:
+            data.update(event_type=event_type, _event_type_source="explicit")
 
         # 日付重複: まだ聞いていなければ先に 3 択を出す(この時点では作らない)
         if overwrite_project_id is None and not skip_duplicate_check:
             found = intake_creation.find_projects_by_event_date(data.get("event_date"))
             if found:
                 # Keep a manual category choice across the duplicate-date prompt.
-                if automatic and event_type in auto.LABEL and data.get("event_type") != event_type:
-                    revised = intake_draft_store.save_draft(dict(data, event_type=event_type))
+                if selected:
+                    revised = intake_draft_store.save_draft(data)
                     if not revised:
                         reply_text(reply_token, MSG_CREATE_FAILED, config.channel_access_token)
                         return

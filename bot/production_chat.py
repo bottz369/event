@@ -73,9 +73,9 @@ def _new():
 
 
 def _images_current(state):
-    from services import artist_automation
+    from services.image_quality import current_pair
     return (state.get('image_validator')==IMAGE_VALIDATOR and state.get('current')
-            and artist_automation.render_evidence_current(state['current']['draft'].settings))
+            and current_pair(state['current']['draft'], state.get('images')))
 
 
 def _status(state):
@@ -148,8 +148,9 @@ def _render(state):
             current[kind] = asset_service.read_image_asset(draft.flyer_settings[key])
     with WORK:
         template=draft.settings.pop('_line_template',None)
+        has_layout = bool(draft.flyer_settings.keys() - {'event_type', 'planned_artist_count'})
         package = production_service.render_package(draft, current['rows'], current.get('background'), current.get('logo'),
-            template=template,preserve_layout=bool(draft.flyer_settings) and template is None,anchors=current.get('anchors'))
+            template=template,preserve_layout=has_layout and template is None,anchors=current.get('anchors'))
     state['current'] = {k: package[k] for k in ('draft', 'rows', 'background', 'logo')}
     state['current']['anchors']=package['metadata'].get('grid')
     state['images'] = package['images']
@@ -204,7 +205,10 @@ def _build(state):
     result = state['result']
     if not result or state['questions']:
         raise ValueError('読み取り結果と確認事項を先に確認してください。')
-    aliases = production_service.match_names(result['event']['artists'], [a.name for a in artist_service.list_artists()])
+    from services import artist_automation
+    # Keep the spelling on which identity, holds and photo evidence were based.
+    aliases = {} if artist_automation.META in result['event'] else production_service.match_names(
+        result['event']['artists'], [a.name for a in artist_service.list_artists()])
     if result['parts']:
         draft, rows = production_service.compile_plan(result['event'], result['parts'], aliases)
     else:
@@ -222,7 +226,6 @@ def _build(state):
         _render(state)
     else:
         draft.settings.setdefault('artist_photos',{}).update(state.get('incoming_photos',{}))
-        from services import artist_automation
         artist_automation.attach(result['event'], draft, _overview(state))
         template = artist_automation.template_for(result['event'], template_service.list_templates())
         from services import asset_service

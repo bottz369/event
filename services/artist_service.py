@@ -84,34 +84,28 @@ def _standin(neg_id: int, name: str) -> ArtistView:
     )
 
 
-def resolve_artists_in_order(names, failures=None) -> List[ArtistView]:
-    """名前リストを、1 件も落とさずに ArtistView のリストへ解決する。
+def resolve_artists_in_order(names, failures=None, *, db=None) -> List[ArtistView]:
+    """Resolve exact catalogue entries and checked overrides for both renderers.
 
-    get_artists_by_names は「artists に無い名前を skip する」既存仕様なので、
-    そのまま grid に渡すと未登録の出演者の枠ごと消える(#4)。マージで改名された
-    旧表記(例「Luna moon」→「LunaMoon」)を書いた場合などに起きる。
-    ここでは未登録の名前にもスタンドインを立て、**枠を残して黒プレースホルダで
-    可視化する**(C-6a と合流)。
-
-    failures に list を渡すと、未登録だった名前を §5 の形式で積む:
-        {"kind": "artist_not_registered", "name": "<name>"}
-
-    ★get_artists_by_names 自体の挙動は変えない(アー写更新など「実体が必要」な
-      呼び出し側がそちらを使い続けるため)。差し込みはこの service 層だけで行う。
+    Preserve every slot, even for missing, ambiguous or deleted names. Repeated
+    appearances share the same lookup. TT may supply its existing read session.
     """
+    from services import project_media
+
     names = list(names or [])
     if not names:
         return []
-
-    resolved = get_artists_by_names(names)
-    by_name = {a.name: a for a in resolved}
+    by_name = project_media.catalogue_for_render()
+    if by_name is None:
+        unique = list(dict.fromkeys(names))
+        resolved = (get_artists_by_names(unique) if db is None
+                    else artist_repo.get_artists_by_names(db, unique))
+        by_name = project_media.unique_artists(resolved)
 
     out: List[ArtistView] = []
     neg = 0
     for n in names:
-        found = by_name.get(n)
-        from services.project_media import resolve
-        found = resolve(n, found)
+        found = project_media.resolve(n, by_name.get(n))
         if found is not None:
             out.append(found)
             continue

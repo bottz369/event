@@ -394,10 +394,18 @@ def _handle_project_save() -> None:
             regenerate_grid_preview()
         elif tab == TAB_FLYER:
             # フライヤーは grid 画像と TT 画像を素材にするので依存から順に作る
-            regenerate_grid_preview()
-            regenerate_tt_preview()
-            if active_id is not None:
-                regenerate_flyer_preview(active_id)
+            from services.project_media import render_context
+            from views.flyer import _clear_flyer_results
+            draft = session_manager.get_draft_project()
+            _clear_flyer_results()
+            with render_context(draft.settings if draft else None):
+                grid_ok = regenerate_grid_preview()
+                tt_ok = regenerate_tt_preview()
+            if not grid_ok or not tt_ok:
+                st.error("保存は完了しましたが、素材画像の生成に失敗したため合成を中止しました。")
+                return
+            if active_id is not None and not regenerate_flyer_preview(active_id):
+                return
         else:
             mark_overview_saved()
 

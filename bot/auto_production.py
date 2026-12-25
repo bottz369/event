@@ -131,8 +131,8 @@ def _review(s):
 
 
 def _preview_messages(s):
-    from services import artist_automation
-    if not artist_automation.render_evidence_current(s.package['draft'].settings):
+    from services.image_quality import current_pair
+    if not current_pair(s.package['draft'], s.package['images']):
         s.stage='review'
         return [_controls(s,'アー写の最新確認が必要です。「確認して生成」で画像を作り直してください。', [('確認して生成','preview')])]
     main=_transport();messages=[]
@@ -229,7 +229,9 @@ def _render(s):
     from services import artist_automation
     parts=[p for i,p in enumerate(s.result['parts']) if s.selected is None or i in s.selected]
     names=list(dict.fromkeys([r['artist'] for p in parts for r in p['rows']]+s.result['event']['artists']))
-    aliases=production.match_names(names,[a.name for a in artist_service.list_artists()]);aliases.update(s.aliases)
+    aliases = {} if artist_automation.META in s.result['event'] else production.match_names(
+        names, [a.name for a in artist_service.list_artists()])
+    aliases.update(s.aliases)
     draft,rows=production.compile_plan(s.result['event'],parts,aliases)
     if s.target_id:
         from services import production_update
@@ -287,8 +289,8 @@ def _save(s):
     from services import production_service as production,asset_service
     if s.project_id or s.uncertain:raise ValueError('保存済み、または保存結果の確認待ちです。アプリの一覧を確認してください。')
     package=s.package
-    from services import artist_automation
-    if not artist_automation.render_evidence_current(package['draft'].settings):
+    from services.image_quality import current_pair
+    if not current_pair(package['draft'], package['images']):
         s.stage='review'
         raise ValueError('アー写の最新確認が必要です。「確認して生成」で画像を作り直してから保存してください。')
     if s.target_id:

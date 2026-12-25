@@ -340,15 +340,19 @@ def regenerate_tt_preview():
         from services.project_media import render_with,pending_timetable
         draft = session_manager.get_draft_project()
         img = pending_timetable(font_path) if draft and draft.settings.get('production_timetable_pending') else render_with(
-            draft.settings.get('artist_photos') if draft else None, generate_timetable_image,
+            draft.settings if draft else None, generate_timetable_image,
             gen_list, font_path=font_path, columns=st.session_state.tt_columns,
             style=st.session_state.get("tt_style")
         )
+        from services.image_quality import validate_output
+        validate_output(img)
     except Exception as e:
         st.error(f"タイムテーブル画像の生成エラー: {e}")
         return False
 
+    from services.project_previews import source_signature
     st.session_state.last_generated_tt_image = img
+    st.session_state.tt_preview_sources = source_signature(draft.settings if draft else {})
     st.session_state.tt_last_generated_params = {
         "gen_list": gen_list,
         "font": st.session_state.tt_font,
@@ -962,8 +966,12 @@ def render_timetable_page():
             # ハンドラが保存後の状態から作り直す。レンダー毎の自動生成は禁止
             # (罠16 / Phase 3 stop-autogen)。
             _tt_img = st.session_state.get("last_generated_tt_image")
+            from services.project_previews import sources_current
+            project = session_manager.get_draft_project()
             if not _tt_img:
                 st.info("プロジェクトを保存するとプレビューが表示されます。")
+            elif not project or not sources_current(project.settings, st.session_state.get('tt_preview_sources')):
+                st.warning("アー写の確認が必要です。再生成してください。")
             elif tt_preview_is_stale():
                 st.caption("👇 直近に保存したときのプレビュー")
                 st.warning("変更を保存するとプレビューが更新されます。")

@@ -9,8 +9,9 @@ from PIL import Image, ImageDraw, ImageFont
 from models import ProjectDraft, TicketDraft, FreeTextDraft, TimetableRowDraft
 from models.event_format import KEY, new_part, schedule
 from models.timetable import build_grid_order_from_rows
-from services.production_intake import normalized
+from services.production_normalization import key as normalized
 from services.project_media import draft_render
+from services.image_quality import validate_output
 
 MAX_ROWS = 100
 
@@ -188,14 +189,17 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     logo_image=open_image(logo) if logo else title_logo(project.title,font)
     sources={};failures=[]
     from models.event_format import options
-    cfg=project.settings.get(KEY) or options(project.settings)
+    cfg=options(project.settings)
+    cfg.setdefault('enabled', False)
     project.settings[KEY]=cfg
     if cfg['enabled']:
         for variant in ('grid','tt'): sources[variant]=event_format_service.render(project,variant,failures=failures)
     else:
         from services.comingsoon import resolve_public_artists
         artists=resolve_public_artists(build_grid_order_from_rows(rows), rows, failures=failures)
-        counts=[int(n) for n in project.grid_settings['row_counts_str'].split(',')]
+        counts=[int(n) for n in str(project.grid_settings.get('row_counts_str') or '').split(',') if n.strip()]
+        if not counts:
+            counts = [5] * (len(artists)//5) + ([len(artists)%5] if len(artists)%5 else [])
         grid_font=font_service.ensure_font_path(project.settings.get('grid_font') or 'keifont.ttf')
         tt_font=font_service.ensure_font_path(project.settings.get('tt_font') or 'keifont.ttf')
         if not grid_font or not tt_font:raise ValueError('テンプレートのフォントを準備できませんでした。')
@@ -219,6 +223,7 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     results={};metadata={};layout_reports={};final_args={};anchors_applied=False
     for variant,source in sources.items():
         if source is None: raise ValueError('出演者の画像を生成できませんでした。')
+        validate_output(source)
         # Fit the image into the content area without stretching faces or type.
         width_pct=min(94,max(10,round(560*source.width/(1080*source.height)*100)))
         height_pct=width_pct
@@ -316,6 +321,8 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
             errors=issues(meta)
             if errors:raise ValueError('保存する配置の検査を通過しませんでした：'+'、'.join(errors[:3]))
             results[variant]=png(image);metadata[variant]=meta
+    for output in results.values():
+        validate_output(output)
     # Keep the reviewed event type across appearance-only template applications.
     if draft.flyer_settings.get('event_type') in ('girls','mens'):
         styles['event_type'] = draft.flyer_settings['event_type']
@@ -331,7 +338,7 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
     if cfg.get('free_viewing'):
         text+='\n\n■観覧無料\n'+cfg.get('free_text','')+'\n'+cfg.get('free_notices','')
     from services.project_previews import KEY as PREVIEW_KEY, snapshot
-    preview = snapshot(results)
+    preview = snapshot(results, project.settings)
     if preview: project.flyer_settings[PREVIEW_KEY] = preview
     return dict(draft=project,rows=deepcopy(rows),images=results,background=background,logo=logo_data,
                 text=text,failures=failures,metadata=metadata,layout_reports=layout_reports,asset_ids={})
@@ -346,8 +353,9 @@ def persist_new_project(draft,rows,images=None):
     draft.settings['comingsoon_rows'] = [dict(index=i, artist=r.artist_name)
                                         for i, r in enumerate(rows) if r.is_comingsoon and not r.is_special_row]
     if images is not None:
-        from services.project_previews import KEY as PREVIEW_KEY, prepare
-        draft.flyer_settings[PREVIEW_KEY]=prepare(images)
+        from services.project_previews import KEY as PREVIEW_KEY, prepare_for_settings
+        draft.flyer_settings[PREVIEW_KEY] = prepare_for_settings(
+            images, draft.settings, draft.flyer_settings.get(PREVIEW_KEY))
     db=SessionLocal()
     try:
         project=project_repo.stage_new_draft(db,draft)

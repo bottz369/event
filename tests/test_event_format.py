@@ -149,7 +149,7 @@ def test_api_uses_shared_renderer_for_enabled_format(monkeypatch, variant):
     monkeypatch.setattr(renderer, "project_from_db", lambda pid: project)
     def fake_render(project, mode, finished=False, failures=None):
         calls.append((mode, finished))
-        return Image.new("RGBA", (10, 10))
+        return Image.new("RGBA", (10, 10), "navy")
     monkeypatch.setattr(renderer, "render", fake_render)
     assert api.render_flyer_png_for_project(1, variant).startswith(b"\x89PNG")
     assert calls == [(variant, True)]

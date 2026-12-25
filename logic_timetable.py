@@ -149,46 +149,24 @@ def _load_and_fit_tt(url, target_w, target_h, filename=None, photo_cover=False):
 # =========================================================
 # Phase 3 P2: アー写画像並列取得ヘルパー (TT 用、Grid 側と同型)
 # =========================================================
+_NO_PHOTO = {"", "OPEN / START", "開演前物販", "終演後物販", "comingsoon"}
+
+
 def _prefetch_tt_images(timetable_data, db, target_size=None, failures=None, photo_cover=False):
-    """timetable_data の全行をスキャンして name_str → PIL.Image の dict を返す。
-    ThreadPoolExecutor で並列 HTTP 取得。出力画像 (タイムテーブル合成結果) は不変。
-    HTTP 取得の wall-clock 時間を短縮するための取得フェーズのみ並列化。
+    """Resolve once on the caller thread, then fetch each visible name once."""
+    from database import get_image_url
+    from services.artist_service import resolve_artists_in_order
+    from services.project_media import photo_url
 
-    - Artist 解決: 既存 draw_one_row 内と同じロジック (name 完全一致 → ilike fallback)
-    - 物販系 ("OPEN / START" / "開演前物販" / "終演後物販") はスキップ
-    - URL 生成 (get_image_url) は直列 (DB を引かない・軽い文字列処理)
-    - HTTP 取得は max_workers=8 で並列
-    - 失敗時は None を返す (既存 load_image の挙動と同じ)
-    - 同名行は同じ画像を共有 (1 回取得で済む)
-    - DB 二重引き (prefetch でも draw_one_row 内でも Artist を引く) は今回許容。
-      DB N+1 解消は別タスク。
-    """
-    from database import Artist, get_image_url
-    SKIP_NAMES = {"OPEN / START", "開演前物販", "終演後物販", "comingsoon"}
-
-    # 1. name_str → url を集める (DBクエリ + URL生成は直列)
+    names = dict.fromkeys(str(row[1]) for row in timetable_data if row and len(row) >= 2 and row[1])
+    visible = [name for name in names if name.strip() not in _NO_PHOTO]
     name_to_url = {}
     name_to_filename = {}
-    for row in timetable_data:
-        if not row or len(row) < 2:
-            continue
-        name_str = str(row[1]).strip()
-        if not name_str or name_str in SKIP_NAMES:
-            continue
-        if name_str in name_to_url:
-            continue
-        artist = db.query(Artist).filter(Artist.name == name_str, Artist.is_deleted == False).first()
-        if not artist:
-            clean = name_str.replace(" ", "").replace("　", "")
-            if clean:
-                artist = db.query(Artist).filter(Artist.name.ilike(f"%{clean}%"), Artist.is_deleted == False).first()
-        from services.project_media import resolve
-        artist = resolve(name_str, artist)
-        if artist and artist.image_filename:
-            url = get_image_url(artist.image_filename)
-            if url:
-                name_to_url[name_str] = url
-                name_to_filename[name_str] = artist.image_filename
+    for artist in resolve_artists_in_order(visible, db=db):
+        url = photo_url(artist, get_image_url, failures)
+        if url:
+            name_to_url[artist.name] = url
+            name_to_filename[artist.name] = artist.image_filename
 
     # 2. ThreadPoolExecutor で並列 HTTP 取得
     image_cache = {}
@@ -304,44 +282,26 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
     row_img = Image.new('RGBA', (int(row_width), int(row_height)), (0, 0, 0, 0))
     has_image = False
 
-    if name_str and name_str not in ["OPEN / START", "開演前物販", "終演後物販", "comingsoon"]:
-        try:
-            from database import Artist, get_image_url
-            artist = db.query(Artist).filter(Artist.name == name_str, Artist.is_deleted == False).first()
-            if not artist:
-                clean = name_str.replace(" ", "").replace("　", "")
-                if clean: artist = db.query(Artist).filter(Artist.name.ilike(f"%{clean}%"), Artist.is_deleted == False).first()
-
-            from services.project_media import resolve
-            artist = resolve(name_str, artist)
-            if artist and artist.image_filename:
-                url = get_image_url(artist.image_filename)
-                if url:
-                    # Phase 3 P2: 並列取得済みの image_cache から取り出し (image_cache=None のとき従来動作にフォールバック)
-                    if image_cache is not None:
-                        img = image_cache.get(name_str)
-                    else:
-                        # image_cache 無しの直列フォールバック経路(外部/旧呼び出し用)。
-                        # prefetch を通らないので、ここで失敗を拾う必要がある。
-                        img = load_image(url)
-                        if img is not None and not style.get('photo_cover'):
-                            from services.face_framing import fit_timetable
-                            img = fit_timetable(img, artist.image_filename, (int(row_width), int(row_height)))
-                        if img is None and failures is not None:
-                            # 同じアーティストが複数行にいても 1 件だけ記録する
-                            if not any(f.get("kind") == "artist_photo" and f.get("name") == name_str
-                                       for f in failures):
-                                failures.append({
-                                    "kind": "artist_photo",
-                                    "name": name_str,
-                                    "url": url,
-                                    "reason": "fetch_failed",
-                                })
-                    if img:
-                        img_fitted = ImageOps.fit(img, (int(row_width), int(row_height)), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-                        row_img.paste(img_fitted, (0, 0))
-                        has_image = True
-        except Exception: pass
+    if name_str not in _NO_PHOTO:
+        # Even an empty cache is authoritative. Never query again after a hold
+        # or failed fetch. Standalone rows use the same lookup as a full table.
+        if image_cache is None:
+            image_cache = _prefetch_tt_images(
+                [row_data], db, target_size=row_img.size, failures=failures,
+                photo_cover=style['photo_cover'],
+            )
+        img = image_cache.get(str(row_data[1]))
+        if img is not None:
+            try:
+                img_fitted = ImageOps.fit(img, row_img.size, method=Image.Resampling.LANCZOS,
+                                          centering=(0.5, 0.5))
+                row_img.paste(img_fitted, (0, 0))
+                has_image = True
+            except Exception:
+                logger.warning("Artist photo render failed for %r", name_str, exc_info=True)
+                if failures is not None:
+                    failures.append(dict(kind="artist_photo", name=name_str,
+                                         url=None, reason="render_failed"))
 
     if style.get('photo_overlay_color'):
         from PIL import ImageColor
@@ -387,13 +347,11 @@ def draw_one_row(draw, canvas, base_x, base_y, row_data, font_path, db, row_widt
 def generate_timetable_image(timetable_data, font_path=None, columns=2, failures=None, canvas_height=None, style=None):
     style = normalize_style(style)
     render_height = canvas_height if canvas_height is not None else CANVAS_HEIGHT
-    if not timetable_data: return Image.new('RGBA', (COL1_CANVAS_WIDTH, render_height), (0,0,0,255))
+    if not timetable_data:
+        raise ValueError("タイムテーブルのデータがありません。")
     if style['venue_sections']:
         from services.timetable_venues import render
         return render(timetable_data, font_path, columns, failures, render_height, style)
-    
-    if st is not None:
-        st.toast("画像生成完了！", icon="✅")
     
     from database import SessionLocal
     db = SessionLocal()
@@ -452,7 +410,8 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
         # --- 左列の描画 ---
         y = margin_between_rows / 2
         for row in left_data:
-            draw_one_row(draw, canvas, 0, y, row, font_path, db, single_col_width, row_height, columns, image_cache=image_cache, style=style)
+            draw_one_row(draw, canvas, 0, y, row, font_path, db, single_col_width, row_height,
+                         columns, image_cache=image_cache, failures=failures, style=style)
             y += slot_height
 
         # --- 右列の描画 ---
@@ -460,18 +419,15 @@ def generate_timetable_image(timetable_data, font_path=None, columns=2, failures
             right_col_start_x = single_col_width + gap
             y = margin_between_rows / 2 
             for row in right_data:
-                draw_one_row(draw, canvas, right_col_start_x, y, row, font_path, db, single_col_width, row_height, columns, image_cache=image_cache, style=style)
+                draw_one_row(draw, canvas, right_col_start_x, y, row, font_path, db, single_col_width,
+                             row_height, columns, image_cache=image_cache, failures=failures, style=style)
                 y += slot_height
             
-        return canvas
-
-    except Exception as e:
         if st is not None:
-            st.error(f"エラー: {e}")
-        else:
-            # API / Bot 経路では画面が無いのでログに出す(黙って赤画像を返さない)。
-            logging.getLogger(__name__).error("generate_timetable_image failed: %s", e, exc_info=True)
-        # 戻り値は従来どおり赤いダミー画像(呼び出し側の分岐を変えないため)。
-        return Image.new('RGBA', (COL1_CANVAS_WIDTH, render_height), (255,0,0,255))
+            st.toast("画像生成完了！", icon="✅")
+        return canvas
+    except Exception:
+        logger.exception("generate_timetable_image failed")
+        raise
     finally:
         db.close()

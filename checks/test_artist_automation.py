@@ -481,7 +481,8 @@ def test_saved_chat_can_retry_enrichment_without_creating_another_project(monkey
     from services import line_production_save,production_update
     draft=ProjectDraft(title='2025年架空公演',settings={auto.META:{NAME:{'pending':'検証中'}}})
     rows=[TimetableRowDraft(artist_name=NAME)]
-    state=chat._new();state.update(current=dict(draft=draft,rows=rows),images={'grid':b'grid','tt':b'tt'},render_ready=True)
+    from checks.image_fixture import preview_pair
+    state=chat._new();state.update(current=dict(draft=draft,rows=rows),images=preview_pair(),render_ready=True)
     saved=deepcopy(draft);saved.id=77
     persist=Mock(return_value=77)
     monkeypatch.setattr(line_production_save,'persist',persist)

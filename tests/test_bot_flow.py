@@ -181,7 +181,8 @@ def test_upload_generated_png_uses_fixed_key_and_cache_buster(monkeypatch):
                         lambda f, name: seen.setdefault("name", name) or name)
     monkeypatch.setattr(database, "get_image_url", lambda n: "https://cdn.invalid/%s" % n)
 
-    url = bm.upload_generated_png(b"PNGDATA", 39, "grid", now=1234567890)
+    from checks.image_fixture import sample_png
+    url = bm.upload_generated_png(sample_png(), 39, "grid", now=1234567890)
     assert seen["name"] == "generated/39/flyer_grid.png", "キーは (pid, variant) 固定=上書き"
     assert url == "https://cdn.invalid/generated/39/flyer_grid.png?t=1234567890"
 
@@ -191,7 +192,8 @@ def test_upload_generated_png_returns_none_on_failure(monkeypatch):
 
     monkeypatch.setattr(database, "upload_image_to_supabase", lambda f, name: None)
     monkeypatch.setattr(database, "get_image_url", lambda n: None)
-    assert bm.upload_generated_png(b"X", 1, "tt") is None
+    from checks.image_fixture import sample_png
+    assert bm.upload_generated_png(sample_png(), 1, "tt") is None
 
 
 def test_build_preview_png_downscales():

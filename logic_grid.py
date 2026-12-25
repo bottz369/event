@@ -361,6 +361,8 @@ def _fetch_grid_images_parallel(target_artists, failures=None):
     - image_filename が無い / URL が None の artist は dict に含めない
       → 呼び出し側で None が返り、create_unregistered_photo_placeholder にフォールバック
     """
+    from services.project_media import photo_url
+
     # dedupe (artist.id がキー)
     by_id = {}
     for a in target_artists:
@@ -371,9 +373,7 @@ def _fetch_grid_images_parallel(target_artists, failures=None):
     # 取得対象を url_jobs にまとめる (URL 生成は直列・軽い)
     url_jobs = []  # list of (artist_id, url)
     for a in by_id.values():
-        if not a.image_filename:
-            continue
-        url = get_image_url(a.image_filename)
+        url = photo_url(a, get_image_url, failures)
         if not url:
             continue
         url_jobs.append((a.id, url))
@@ -445,8 +445,8 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
     """
     from models.grid_photo import normalize_offsets
     offsets = normalize_offsets(photo_offsets)
-    from services.project_media import resolve
-    target_artists = [resolve(a.name, a) if not getattr(a, 'is_comingsoon', False) else a for a in artists]
+    from services.project_media import resolve_grid
+    target_artists = resolve_grid(artists)
     total_images = len(target_artists)
     if total_images == 0: return None
 
@@ -590,6 +590,9 @@ def generate_grid_image(artists, image_dir_unused, font_path="keifont.ttf", row_
             except Exception as e:
                 logger.warning("artist photo render failed: name=%r: %s",
                                artist_name, e, exc_info=True)
+                if failures is not None:
+                    failures.append(dict(kind="artist_photo", name=artist_name,
+                                         url=None, reason="render_failed"))
                 # 加工中の例外でも、利用者から見れば「写真が出ていない枠」なので
                 # 同じ案内を出す(やることも同じ = アー写を登録し直す)。
                 ph = create_unregistered_photo_placeholder(

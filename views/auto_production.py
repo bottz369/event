@@ -244,6 +244,10 @@ def render():
         st.caption('AI背景を選んだ場合は画像生成の利用料が発生します。同じ背景条件のプレビュー作り直しは、作成済みの背景を再利用します。')
         package=state.get('package')
         if not package:return
+        from services.image_quality import current_pair
+        if not current_pair(package['draft'], package['images']):
+            st.warning('アー写と出力画像を確認して、プレビューを再生成してください。')
+            return
         st.subheader('③ 完成プレビュー')
         if package.get('layout_reports'):st.success('書体・配色を維持し、配置の自動調整と重なり・はみ出し検査を通過しました。')
         stale=state.get('preview_hash')!=current

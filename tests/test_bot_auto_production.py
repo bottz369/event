@@ -49,7 +49,8 @@ def result():
 
 
 def package():
-    return dict(images={'grid':b'grid','tt':b'tt'},draft=SimpleNamespace(title='Test',flyer_settings={},settings={}),
+    from checks.image_fixture import preview_pair
+    return dict(images=preview_pair(),draft=SimpleNamespace(title='Test',flyer_settings={},settings={}),
                 rows=['row'],background=b'bg',logo=b'logo',asset_ids={},failures=[])
 
 

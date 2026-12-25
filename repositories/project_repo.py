@@ -211,6 +211,7 @@ def apply_draft(
     proj.tickets_json = json.dumps([t.to_dict() for t in draft.tickets], ensure_ascii=False)
     proj.ticket_notes_json = json.dumps(list(draft.ticket_notes), ensure_ascii=False)
     proj.free_text_json = json.dumps([f.to_dict() for f in draft.free_texts], ensure_ascii=False)
+    previous_settings = getattr(proj, "settings_json", None)
     saved_settings = dict(draft.settings)
     if rows is not None:
         saved_settings["comingsoon_rows"] = [
@@ -235,6 +236,16 @@ def apply_draft(
                 f"treating as empty: {e}"
             )
     merged_flyer = dict(existing_flyer)
+    preview = merged_flyer.get('_project_preview')
+    if isinstance(preview, dict) and preview.get('version', 1) == 1:
+        # An edit can remove automatic photo records. It must not turn the old
+        # untracked PNG into a manual one. Retain the actual files and metadata.
+        previous = _parse_json(previous_settings, None)
+        if not isinstance(previous, dict) or any(
+            previous.get(key) != saved_settings.get(key)
+            for key in ('artist_photos', 'artist_research_v1')
+        ):
+            preview['invalidated'] = True
     # Generated files belong to the last successful render, not an editor snapshot.
     # An older open editor must not restore stale download links on an overview save.
     merged_flyer.update({k:v for k,v in (draft.flyer_settings or {}).items()

@@ -1,14 +1,13 @@
 """Owner-DM artist research. Never create artist records until the project is saved."""
 
 import datetime as dt
-import hashlib
-import io
 import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from services import artist_web as web
+from services.artist_fetch import Batch, phase
 from services.production_normalization import key
 
 LOG = logging.getLogger(__name__)
@@ -39,7 +38,7 @@ def explicit_kind(overview):
     return values[-1] if values else None
 
 
-def _cached(names):
+def _cached(names, batch=None):
     # Read only previous verified per-artist quotes. Never count a co-bill as evidence.
     import json
 
@@ -73,20 +72,22 @@ def _cached(names):
                     result.setdefault(n, dict(item))
     # A stored version/boolean is not proof. Apply the current primary-source
     # validator again; legacy records cannot silently retain a category or photo.
-    checked = {}
-    for n, item in result.items():
-        try: value = recheck(n,item,need_photo=bool(item.get('path')))
+    batch = batch or Batch()
+    def refresh(entry):
+        n, item = entry
+        try: value = recheck(n,item,need_photo=bool(item.get('path')), batch=batch)
         except Exception:
             LOG.warning('cached artist evidence held')
-            continue
+            return None
         if value.get('category'):
             if item.get('path') and value.get('photo') == item.get('photo'):
                 value['path'] = item['path']
-            checked[n] = value
-    return checked
+            return n, value
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(entry for entry in pool.map(refresh, result.items()) if entry)
 
 
-def _check(row, need_photo, pages=None):
+def _check(row, need_photo, pages=None, batch=None):
     name = row['name']
     item = {'date': dt.date.today().isoformat(), 'validator': web.VERSION,
             'input_name': name, 'pending': web.IDENTITY_HOLD}
@@ -97,24 +98,23 @@ def _check(row, need_photo, pages=None):
 
     def page(url):
         if url not in pages:
-            try: pages[url] = web.Page(url)
-            except Exception: pages[url] = None
+            pages[url] = (batch or Batch()).page(url)
         return pages[url]
 
     identity_pages = []
     for url in dict.fromkeys([row.get('source',''),row.get('photo_page','')]):
         if not url: continue
         current = page(url)
-        if current is not None:
-            if not current.identifies(name): return item
-            identity_pages.append(current)
+        if current is None or not current.identifies(name): return item
+        identity_pages.append(current)
     if not identity_pages: return item
     primary = identity_pages[0]
     for current in pages.values():
         if current is not None and current.identifies(name) and not primary.related(current):
             item['pending'] = web.AMBIGUOUS_HOLD
             return item
-    item.update(identity_name=sorted(primary.primary)[0],
+    item.update(identity_name=sorted(primary.primary)[0], identity_signature=primary.identity_signature(),
+        identity_aliases=sorted(primary.names_for(name)),
         identity_sources=[p.url for p in pages.values() if p is not None and p.identifies(name)])
     item['pending'] = web.RIGHTS_HOLD
     if row.get('source') and page(row['source']) is not None:
@@ -134,41 +134,35 @@ def _check(row, need_photo, pages=None):
     return item
 
 
-def _search(batch, missing):
-    rows = web.discover(batch)
+def _search(names, missing, batch=None):
+    batch = batch or Batch()
+    rows = batch.discover(names)
     urls = list(dict.fromkeys(u for r in rows.values() if isinstance(r,dict)
         for u in (r.get('source'),r.get('photo_page')) if isinstance(u,str) and u))
     # Include consulted official candidates, so two unrelated same-name official
     # sites cannot be resolved merely by ambiguous=false from the model.
-    from urllib.parse import urlsplit
-    hosts = {urlsplit(u).hostname for u in urls}
     for url in getattr(rows,'sources',()):
         try: parsed = web._url(url)
         except (ValueError,TypeError): continue
-        profile = re.search(r'/(?:artists?|groups?|profiles?)/',parsed.path)
-        if parsed.hostname not in hosts or profile:
-            if not re.search(r'\.(?:pdf|jpg|jpeg|png|webp|gif)$',parsed.path,re.I):
-                urls.append(url); hosts.add(parsed.hostname)
+        if not re.search(r'\.(?:pdf|jpg|jpeg|png|webp|gif)$',parsed.path,re.I):
+            urls.append(url)
     urls = list(dict.fromkeys(urls))
     if len(urls)>MAX_PAGES:
-        return {n:dict(input_name=n,validator=web.VERSION,pending=web.AMBIGUOUS_HOLD) for n in batch}
-    def load(url):
-        try: return url, web.Page(url)
-        except Exception: return url, None
+        return {n:dict(input_name=n,validator=web.VERSION,pending=web.AMBIGUOUS_HOLD) for n in names}
     with ThreadPoolExecutor(max_workers=3) as pool:
-        pages = dict(pool.map(load,urls))
+        pages = dict(zip(urls, pool.map(batch.page, urls)))
     result = {}
-    for n in batch:
+    for n in names:
         try:
             if n in rows and key(rows[n].get('name'))==key(n):
-                result[n] = _check(rows[n],n in missing,pages)
+                result[n] = _check(dict(rows[n], name=n), n in missing, pages, batch)
         except Exception:
             result[n] = dict(pending=web.IDENTITY_HOLD)
             LOG.warning('artist evidence held')
     return result
 
 
-def recheck(name, record, need_photo=True):
+def recheck(name, record, need_photo=True, *, batch=None):
     """Re-evaluate persisted evidence; never trust old approval flags or paths."""
     if not isinstance(record,dict) or record.get('validator')!=web.VERSION or key(record.get('input_name'))!=key(name):
         return dict(pending='保存済み調査結果の再確認が必要です（旧判定は利用しません）')
@@ -177,41 +171,51 @@ def recheck(name, record, need_photo=True):
     sources = record.get('identity_sources',[])
     if not isinstance(sources,list) or len(sources)>MAX_PAGES or any(not isinstance(u,str) for u in sources):
         return dict(pending=web.AMBIGUOUS_HOLD)
+    batch = batch or Batch()
     pages = {}
     for url in sources:
-        try: pages[url] = web.Page(url)
-        except Exception: pages[url] = None
+        pages[url] = batch.page(url)
+        if pages[url] is None or not pages[url].identifies(name):
+            return dict(pending=web.IDENTITY_HOLD)
     row = dict(name=name,source=record.get('source',''),category=record.get('category','unknown'),
         category_quote=record.get('quote',''),photo_page=record.get('page',''),
         photo_url=record.get('photo',''),permission_quote=record.get('grant',''))
-    checked=_check(row,need_photo,pages)
+    checked=_check(row,need_photo,pages,batch)
+    if any(record.get(field) and record[field] != checked.get(field)
+           for field in ('identity_signature', 'identity_name', 'identity_aliases')):
+        return dict(pending=web.AMBIGUOUS_HOLD)
     if not record.get('photo') and record.get('pending') and checked.get('pending')==web.RIGHTS_HOLD:
         checked['pending']=record['pending']
     return checked
 
 
-def approved_path(name, path, record):
+def approved_path(name, path, record, *, batch=None):
     if not isinstance(path,str) or not re.fullmatch(r'artist_research/[0-9a-f]{64}\.jpg',path) or not isinstance(record,dict) or record.get('path')!=path:
         return False, '保存済み写真と調査結果の対応を確認できません'
-    checked = recheck(name,record)
+    batch = batch or Batch()
+    checked = recheck(name,record,batch=batch)
     if not checked.get('photo'):
         return False, checked.get('pending',web.RIGHTS_HOLD)
+    if record.get('pending') or not record.get('identity_signature') or not record.get('identity_aliases'):
+        return False, web.IDENTITY_HOLD
     try:
-        raw = web.clean_photo(web.fetch(checked['photo'],image=True))
-        if path != 'artist_research/'+hashlib.sha256(raw).hexdigest()+'.jpg':
+        if path != batch.path(checked['photo']):
             return False, '公式配布写真が更新されているため、保存済み写真の再確認が必要です'
     except Exception:
         return False, '公式写真の取得・検品を再確認できません'
     return True, ''
 
 
-def research(event, overview, overrides=()):
+@phase
+def research(event, overview, overrides=(), *, batch):
     """Attach JSON-only provenance to the current draft. No external writes."""
     if not enabled():
         return ""
     names = list(dict.fromkeys(event.get("artists") or []))
     # A blank template listing both options is not a selection.
     explicit = explicit_kind(overview)
+    if not explicit and event.get('_event_type_source') == 'explicit' and event.get('event_type') in LABEL:
+        explicit = event['event_type']
     event["event_type"] = explicit
     event['_event_type_source'] = 'explicit' if explicit else None
     evidence = {}
@@ -243,7 +247,7 @@ def research(event, overview, overrides=()):
         event["_held"] = sorted(conflicts)
         missing = [n for n in missing if n not in conflicts]
         try:
-            evidence = _cached(names)
+            evidence = _cached(names, batch)
         except Exception:
             LOG.warning("artist history unavailable")
         wanted = list(
@@ -261,7 +265,7 @@ def research(event, overview, overrides=()):
         ][:MAX_SEARCH]
         with ThreadPoolExecutor(max_workers=3) as pool:
             tasks = [
-                pool.submit(_search, wanted[i : i + BATCH], set(missing)|set(saved_auto))
+                pool.submit(_search, wanted[i : i + BATCH], set(missing)|set(saved_auto), batch)
                 for i in range(0, len(wanted), BATCH)
             ]
             for task in as_completed(tasks):
@@ -284,30 +288,22 @@ def research(event, overview, overrides=()):
     return ("種別指定：" if explicit else "出演者の公式情報から判定：") + LABEL[kind]
 
 
-def _stage(url):
-    from database import upload_image_to_supabase
-
-    raw = web.clean_photo(web.fetch(url, image=True))
-    path = "artist_research/" + hashlib.sha256(raw).hexdigest() + ".jpg"
-    if upload_image_to_supabase(io.BytesIO(raw), path) != path:
-        raise ValueError("upload failed")
-    return path
-
-
-def prepare(event, names, settings):
+@phase
+def prepare(event, names, settings, *, batch):
     """Preview with project-local paths. Do not change the shared artist directory."""
     if not enabled() or META not in event:
         return
     # A restored draft can contain an event_type inferred by the old validator.
     # Only an explicit user field survives without fresh per-artist evidence.
-    explicit = event.get('event_type') if event.get('_event_type_source')=='explicit' else None
+    explicit = (event.get('event_type') if event.get('_event_type_source')=='explicit'
+                and event.get('event_type') in LABEL else None)
     source_records=event.get(META) or {}
     if not isinstance(source_records,dict): source_records={}
     event_names=list(dict.fromkeys(list(event.get('artists') or [])+list(names)))
     def refresh(name):
         original=source_records.get(name,{})
         if not isinstance(original,dict): original={}
-        try: checked=recheck(name,original,need_photo=bool(original.get('photo')))
+        try: checked=recheck(name,original,need_photo=bool(original.get('photo')),batch=batch)
         except Exception: checked=dict(pending=web.IDENTITY_HOLD)
         if checked.get('photo') and checked.get('photo')==original.get('photo') and original.get('path'):
             checked['path']=original['path']
@@ -316,6 +312,11 @@ def prepare(event, names, settings):
         current=dict(pool.map(refresh,[n for n in event_names if n in source_records]))
     event[META]=current
     event['event_type']=explicit or (None if event.get('_held') else infer(event_names,current))
+    event['_event_type_source'] = 'explicit' if explicit else 'official' if event['event_type'] else None
+    if event['_event_type_source']:
+        settings['_event_type_source'] = event['_event_type_source']
+    else:
+        settings.pop('_event_type_source', None)
     records = {}
     photos = settings.setdefault("artist_photos", {})
     pending = {}
@@ -323,23 +324,29 @@ def prepare(event, names, settings):
         row = dict(event[META].get(name, {}))
         if row:
             records[name] = row
-        if name in event.get("_held", []) and name not in photos:
+        automatic = str(photos.get(name, '')).startswith('artist_research/')
+        if name in event.get("_held", []) and (automatic or name not in photos):
+            photos.pop(name, None)
+            row.pop('path', None)
             records.setdefault(name, row)["pending"] = "表記・重複候補を確認"
-        elif (name in event.get("_missing", []) or name in event.get('_saved_auto',{})) and (name not in photos or str(photos[name]).startswith('artist_research/')):
+        elif (name in event.get("_missing", []) or name in event.get('_saved_auto',{})) and (name not in photos or automatic):
             record = records.setdefault(name, row)
             record['pending'] = row.get('pending',web.RIGHTS_HOLD)
             if row.get("photo"):
                 pending[name] = row
-            if str(photos.get(name,'')).startswith('artist_research/'):
+            if automatic:
                 photos.pop(name,None)
     settings[META] = records
+    # Only the fresh, page-validated rows above may reach staging. Decide once
+    # per URL even when one performer already has a file and another is new.
+    saved_paths = event.get('_saved_auto') or {}
+    new_urls = {row['photo'] for n, row in pending.items() if not saved_paths.get(n)}
     def stage(name, row):
-        checked = recheck(name,row)
-        if not checked.get('photo'):
-            return None,checked
-        path = _stage(checked['photo'])
-        saved = event.get('_saved_auto',{}).get(name)
+        checked = dict(row)
+        saved = saved_paths.get(name)
+        path = batch.path(checked['photo'], stage=checked['photo'] in new_urls)
         if saved and saved!=path:
+            checked.pop('path', None)
             return None,dict(checked,pending='保存済み自動写真との一致を再確認できません（既存画像は維持）')
         return path,checked
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -354,29 +361,40 @@ def prepare(event, names, settings):
                 records[n]['path'] = path
                 records[n].pop("pending", None)
             except Exception:
+                records[n].pop('path', None)
                 records[n]["pending"] = "画像取得・検品失敗"
 
 
 def register(name, path, evidence=None):
-    """Recheck after acquiring the transaction lock; never restore or overwrite a photo."""
+    """Validate the current source before entering the database transaction."""
+    if evidence is not None:
+        valid, reason = approved_path(name, path, evidence)
+        if not valid:
+            return '保留（'+reason+'）'
+    return _record(name, path, evidence)
+
+
+def _record(name, path, evidence):
+    """Recheck the catalogue under lock. Never restore or overwrite a photo."""
     from sqlalchemy import text
 
     from database import Artist, SessionLocal
     from repositories import artist_repo
 
-    if evidence is not None:
-        valid,reason = approved_path(name,path,evidence)
-        if not valid: return '保留（'+reason+'）'
+    # A verified alias may authorize a project photo, never a second artist
+    # record. Lock all spellings in a deterministic order, including the primary.
+    keys = {key(name), *(evidence or {}).get('identity_aliases', [])}
     with SessionLocal() as db:
         if db.bind.dialect.name == "postgresql":
-            db.execute(
-                text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
-                {"name": "line-artist:" + key(name)},
-            )
+            for spelling in sorted(keys):
+                db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:name))"),
+                    {"name": "line-artist:" + spelling},
+                )
         candidates = [
             a
             for a in artist_repo.list_artists(db, include_deleted=True)
-            if key(a.name) == key(name)
+            if key(a.name) in keys
         ]
         if candidates:
             if len(candidates) != 1 or candidates[0].name != name or candidates[0].is_deleted:
@@ -395,7 +413,8 @@ def register(name, path, evidence=None):
         return result
 
 
-def finish(settings, names):
+@phase
+def finish(settings, names, *, batch):
     """Post-commit only. A failed enrichment must never turn a saved project into a retry."""
     if not enabled() or META not in settings:
         return ""
@@ -410,12 +429,27 @@ def finish(settings, names):
         LOG.warning('artist catalogue unavailable after project save')
     counts = dict(registered=0,new=0,added=0,held=0,manual=0)
     held,done = [],[]
+    def candidate(n):
+        items = [a for a in catalog if key(a.name)==key(n)]
+        conflict = bool(items) and (len(items)!=1 or items[0].is_deleted or items[0].name!=n)
+        return (items[0] if items and not conflict else None), conflict
+
+    # Network work only in workers. ORM sessions and writes stay on the caller.
+    def validate(n):
+        try:
+            return n, approved_path(n, settings['artist_photos'][n],
+                                    settings[META].get(n), batch=batch)
+        except Exception:
+            return n, (False, web.RIGHTS_HOLD)
+
+    pending = [n for n in names if available and not candidate(n)[1]
+               and str(settings.get("artist_photos", {}).get(n)).startswith("artist_research/")]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        approvals = dict(pool.map(validate, pending))
     for n in names:
         row = settings.get(META, {}).get(n)
         path = settings.get("artist_photos", {}).get(n)
-        candidates = [a for a in catalog if key(a.name)==key(n)]
-        conflict = candidates and (len(candidates)!=1 or candidates[0].is_deleted or candidates[0].name!=n)
-        existing = candidates[0] if len(candidates)==1 and not candidates[0].is_deleted else None
+        existing, conflict = candidate(n)
         reason = ''
         if not available:
             reason = '登録状況を再確認できないため保留しました。案件は保存済みです'
@@ -425,7 +459,8 @@ def finish(settings, names):
             counts['registered' if existing and existing.image_filename else 'manual'] += 1
             continue
         elif path:
-            try: status = register(n,path,row or {})
+            valid, reason = approvals[n]
+            try: status = _record(n,path,row) if valid else '保留（'+reason+'）'
             except Exception:
                 status = '保留（登録失敗）'
                 LOG.warning('artist registration held')
@@ -454,24 +489,26 @@ def finish(settings, names):
     return '\n'.join(report)[:3500]
 
 
-def checked_photos(photos, records, trusted=()):
+@phase
+def checked_photos(photos, records, *, batch):
     """Ignore unverified persisted automatic photos without changing saved data."""
-    result = {}
-    for name,path in (photos or {}).items():
-        if not str(path).startswith('artist_research/') or (name,path) in trusted:
-            result[name] = path
-            continue
+    def check(entry):
+        name, path = entry
+        if not str(path).startswith('artist_research/'):
+            return entry
         try:
-            valid,_ = approved_path(name,path,(records or {}).get(name))
-            if valid: result[name] = path
+            valid,_ = approved_path(name,path,(records or {}).get(name),batch=batch)
+            if valid: return entry
         except Exception:
             LOG.warning('saved automatic photo held')
-    return result
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(entry for entry in pool.map(check, (photos or {}).items()) if entry)
 
 
 def render_evidence_current(settings):
+    from services.project_media import photos_current
     photos=(settings or {}).get('artist_photos') or {}
-    return checked_photos(photos,(settings or {}).get(META))==photos
+    return photos_current(photos, (settings or {}).get(META))
 
 
 def review(result, overview, overrides=()):
@@ -527,10 +564,12 @@ def finish_draft(draft):
 def attach(event, draft, overview=None):
     if not enabled():
         return
-    if overview is not None:
-        explicit=explicit_kind(overview)
-        if explicit:
-            event.update(event_type=explicit,_event_type_source='explicit')
+    explicit = explicit_kind(overview)
+    if (not explicit and event.get('_event_type_source') != 'explicit'
+            and draft.settings.get('_event_type_source') == 'explicit'):
+        explicit = draft.flyer_settings.get('event_type')
+    if explicit in LABEL:
+        event.update(event_type=explicit,_event_type_source='explicit')
     prepare(event, draft_names(draft), draft.settings)
     if event.get("event_type") in LABEL:
         draft.flyer_settings["event_type"] = event["event_type"]

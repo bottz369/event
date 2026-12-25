@@ -188,8 +188,15 @@ def get_db():
         db.close()
 
 def upload_image_to_supabase(file_obj, filename):
+    # Automatic photos are immutable, content-addressed objects. Even racing
+    # uploads must not overwrite an existing photo with different bytes.
+    immutable = filename.startswith("artist_research/")
     try:
         file_bytes = file_obj.getvalue()
+        if immutable:
+            import hashlib
+            if filename != "artist_research/" + hashlib.sha256(file_bytes).hexdigest() + ".jpg":
+                return None
         content_type = "image/png"
         lower_name = filename.lower()
         if lower_name.endswith(".jpg") or lower_name.endswith(".jpeg"):
@@ -202,10 +209,19 @@ def upload_image_to_supabase(file_obj, filename):
         res = supabase.storage.from_(BUCKET_NAME).upload(
             path=filename,
             file=file_bytes,
-            file_options={"content-type": content_type, "upsert": "true"}
+            file_options={"content-type": content_type, "upsert": "false" if immutable else "true"}
         )
         return filename
     except Exception as e:
+        if immutable:
+            try:
+                previous = supabase.storage.from_(BUCKET_NAME).download(filename)
+                if previous == file_bytes:
+                    return filename
+            except Exception:
+                pass
+            logger.warning("Automatic photo storage unavailable or conflicting")
+            return None
         if st is not None:
             st.error(f"画像アップロードエラー: {e}")
         else:

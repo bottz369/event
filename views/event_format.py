@@ -291,12 +291,20 @@ def signature():
 
 def regenerate():
     from services.event_format_service import render
+    from services.project_previews import source_signature
+    from services.project_media import render_context
+    from services.image_quality import validate_output
     draft = session_manager.get_draft_project()
     st.session_state.pop("event_format_preview", None)
     result = {}
     failures = []
-    for variant in ("tt", "grid"):
-        result[variant] = render(draft, variant, failures=failures)
+    with render_context(draft.settings):
+        for variant in ("tt", "grid"):
+            result[variant] = render(draft, variant, failures=failures)
+            validate_output(result[variant])
+    media = source_signature(draft.settings)
+    st.session_state.grid_preview_sources = media
+    st.session_state.tt_preview_sources = media
     st.session_state.last_generated_grid_image = result["grid"]
     st.session_state.last_generated_tt_image = result["tt"]
     from views.flyer import regenerate_flyer_preview
@@ -304,7 +312,7 @@ def regenerate():
         raise ValueError("フライヤー画像を生成できませんでした。")
     result["flyer_grid"] = st.session_state.flyer_result_grid
     result["flyer_tt"] = st.session_state.flyer_result_tt
-    st.session_state.event_format_preview = dict(signature=signature(), images=result)
+    st.session_state.event_format_preview = dict(signature=signature(), images=result, media=media)
     if failures:
         st.warning("一部の画像素材を取得できませんでした。未登録のアー写は空枠で表示します。")
 
@@ -335,9 +343,13 @@ def render_style():
 
 
 def render_preview(tab):
+    from services.project_previews import sources_current
     preview = st.session_state.get("event_format_preview") or {}
     if preview.get("signature") != signature():
         st.info("上の「プロジェクトを保存する」で全体の画像を生成・更新します。")
+        return
+    if not sources_current(session_manager.get_draft_project().settings, preview.get('media')):
+        st.warning("アー写の確認が必要です。再生成してください。")
         return
     variants = ("flyer_grid", "flyer_tt") if "フライヤー" in tab else (("grid",) if "グリッド" in tab else ("tt",))
     for variant in variants:

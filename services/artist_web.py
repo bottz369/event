@@ -15,7 +15,7 @@ import urllib3
 from PIL import Image, ImageOps
 
 from services.production_intake import TEXT_MODEL, S, _arr, _obj
-from services.artist_evidence import (EvidencePage, compact, key, VERSION,
+from services.artist_evidence import (EvidencePage, compact, key, VERSION, category_kinds, image_query_allowed,
     IDENTITY_HOLD, AMBIGUOUS_HOLD, PHOTO_HOLD, RIGHTS_HOLD)
 
 SCHEMA = _obj(
@@ -122,7 +122,8 @@ def discover(names):
         row = hits[0]
         if not row["source"] or row["source"] not in links or "?" in row["source"]:
             row["source"] = ""
-        if row["photo_page"] not in links or "?" in row["photo_page"] or "?" in row["photo_url"]:
+        if (row["photo_page"] not in links or "?" in row["photo_page"]
+                or not image_query_allowed(row["photo_url"])):
             row["photo_page"] = ""
         if row["source"] or row["photo_page"]:
             found[name] = row
@@ -147,6 +148,8 @@ def _url(url):
 def fetch(url, image=False):
     """Pin the validated address for this connection. No cookies, redirects or env proxies."""
     parsed = _url(url)
+    if image and not image_query_allowed(url):
+        raise ValueError("invalid image query")
     host = parsed.hostname
     addresses = [
         ipaddress.ip_address(a[4][0])
@@ -205,25 +208,20 @@ class Page(EvidencePage):
 
 def category(row, page):
     quote = compact(row["category_quote"])
-    if not page.identifies(row["name"]):
+    if "?" in page.url or not page.identifies(row["name"]):
         return None
     if not quote or len(quote) > 200 or key(quote) not in key(page.text) or not page.category_context(row['name'],quote):
         return None
     if re.search("男女混合|男女混成|男女ユニット|男女グループ", quote):
         return None
-    kinds = {
-        k
-        for k, pattern in (
-            ("girls", r"(?:女性|女子|ガールズ)(?:アイドル|グループ|ユニット)|ガールズバンド"),
-            ("mens", r"(?:男性|男子|メンズ|ボーイズ)(?:アイドル|グループ|ユニット)"),
-        )
-        if re.search(pattern, quote)
-    }
+    kinds = category_kinds(quote)
     return row["category"] if kinds == {row["category"]} else None
 
 
 def verified_photo(row, page):
     url = row.get('photo_url','')
+    if "?" in page.url or not image_query_allowed(url):
+        return None
     _url(url)
     return url if not page.image_reason(row['name'],url,row.get('permission_quote','')) else None
 

@@ -19,7 +19,12 @@ python3 -m pytest tests/test_production_chat.py tests/test_production_chat_rende
 if [ -n "${BOT_TEST_PYTHON:-}" ]; then
   "$BOT_TEST_PYTHON" -m pytest tests/test_bot_production_chat.py -q --disable-warnings
   "$BOT_TEST_PYTHON" -m pytest checks/test_artist_automation.py checks/test_artist_evidence.py -q --disable-warnings
+  "$BOT_TEST_PYTHON" -m pytest checks/test_artist_source_scope.py checks/test_artist_boundaries.py checks/test_artist_pipeline.py checks/test_render_resolution.py checks/test_preview_provenance.py -q --disable-warnings
+  if [ -n "${EVENT_APP_TEST_PG:-}" ]; then
+    "$BOT_TEST_PYTHON" -m pytest checks/test_artist_pg_concurrency.py -q --disable-warnings
+  fi
 fi
 python3 -m pytest tests/test_timetable_stage_events.py -q --disable-warnings
 python3 -m pytest tests/test_timetable_venues.py -q --disable-warnings
+python3 -m pytest tests/test_asset_fetch_failures.py -q --disable-warnings
 echo "=== VERIFY_ALL_GREEN ==="

@@ -37,7 +37,8 @@ from utils.flyer_generator import create_flyer_image_shadow
 from utils.flyer_helpers import format_event_date, format_time_str
 from utils.logger import get_logger
 from utils.text_generator import build_event_summary_text
-from services.project_media import render_with
+from services.image_quality import validate_output
+from services.project_media import render_context, render_with
 
 logger = get_logger(__name__)
 
@@ -187,6 +188,7 @@ def _render_grid_image_for_project(
     if event_project and event_options(event_project.settings).get("enabled"):
         with _render_lock:
             image = render_event(event_project, 'grid', finished=False, failures=failures)
+            validate_output(image)
             return image
 
     with _render_lock:
@@ -218,15 +220,6 @@ def _render_grid_image_for_project(
 
         grid_font = settings.get("grid_font") or "keifont.ttf"
         font_path = os.path.join(FONT_DIR, grid_font)
-
-        # #4: artists に無い名前も枠として残す(未登録は C-6a の黒プレースホルダ)。
-        # 落とすと出演者のセルごと消えて「TT にはいるのにグリッドに出ない」になる。
-        from services.comingsoon import resolve_public_artists
-        from services.timetable_service import get_rows_for_project
-        artists = render_with(settings.get('artist_photos'), resolve_public_artists,
-                              order, get_rows_for_project(project_id), failures=failures)
-        if not artists:
-            return None
 
         # フォントを DB から FONT_DIR へ materialize する(Railway 等 API/Bot 経路では
         # Streamlit view の ensure_font_available を通らず FONT_DIR が空のままになり、
@@ -261,16 +254,27 @@ def _render_grid_image_for_project(
                 font_path, FONT_DIR, _listing,
             )
 
-        img = render_with(settings.get('artist_photos'), generate_grid_image,
-            artists,
-            "",  # image_dir_unused(logic_grid 側で未使用)
-            font_path=font_path,
-            row_counts=row_counts,
-            is_brick_mode=is_brick,
-            alignment=alignment,
-            failures=failures,
-            **({'photo_offsets': grid['photo_offsets']} if grid.get('photo_offsets') else {}),
-        )
+        with render_context(settings):
+            # #4: artists に無い名前も枠として残す(未登録は C-6a の黒プレースホルダ)。
+            # 落とすと出演者のセルごと消えて「TT にはいるのにグリッドに出ない」になる。
+            from services.comingsoon import resolve_public_artists
+            from services.timetable_service import get_rows_for_project
+            artists = resolve_public_artists(order, get_rows_for_project(project_id), failures=failures)
+            if not artists:
+                return None
+
+            img = generate_grid_image(
+                artists,
+                "",  # image_dir_unused(logic_grid 側で未使用)
+                font_path=font_path,
+                row_counts=row_counts,
+                is_brick_mode=is_brick,
+                alignment=alignment,
+                failures=failures,
+                **({'photo_offsets': grid['photo_offsets']} if grid.get('photo_offsets') else {}),
+            )
+        if img is not None:
+            validate_output(img)
         return img
 
 
@@ -304,6 +308,7 @@ def _render_tt_image_for_project(
     if event_project and event_options(event_project.settings).get("enabled"):
         with _render_lock:
             image = render_event(event_project, 'tt', finished=False, failures=failures)
+            validate_output(image)
             return image
 
     with _render_lock:
@@ -374,11 +379,15 @@ def _render_tt_image_for_project(
 
         if settings.get('production_timetable_pending'):
             from services.project_media import pending_timetable
-            return pending_timetable(font_path)
-        return render_with(settings.get('artist_photos'), generate_timetable_image,
-            gen_list, font_path=font_path, columns=tt_columns, failures=failures,
-            style=settings.get("tt_style")
-        )
+            img = pending_timetable(font_path)
+        else:
+            img = render_with(
+                settings, generate_timetable_image, gen_list, font_path=font_path,
+                columns=tt_columns, failures=failures, style=settings.get("tt_style"),
+            )
+        if img is not None:
+            validate_output(img)
+        return img
 
 
 # =========================================================
@@ -584,6 +593,7 @@ def render_flyer_png_for_project(
     if event_project and event_options(event_project.settings).get("enabled"):
         with _render_lock:
             image = render_event(event_project, variant, finished=True, failures=failures)
+            validate_output(image)
             return event_png(image)
 
     if variant not in _FLYER_VARIANTS:
@@ -674,6 +684,7 @@ def render_flyer_png_for_project(
         if img is None:
             return None
 
+        validate_output(img)
         png = _to_png_bytes(img)
         img = None
         gc.collect()

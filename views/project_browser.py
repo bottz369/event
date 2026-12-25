@@ -101,12 +101,20 @@ def render():
         st.session_state['browser_page'] = page
         for p in cards[(page-1)*PAGE_SIZE:page*PAGE_SIZE]:
             with st.container(border=True):
+                if p.get('preview_status') == 'check':
+                    if st.button('アー写の利用条件を再確認して画像とダウンロードを表示',
+                                 key=f"btn_browser_check_{p['id']}"):
+                        with st.spinner('保存時の素材と現在の利用条件を照合しています…'):
+                            p = {**p, **project_service.get_project_preview(p['id'])}
+                if p.get('preview_status') == 'held':
+                    st.warning('画像の出所または現在の利用条件を確認できません。プロジェクトを開き、素材を確認してフライヤーを再生成してください。')
                 grid_col, tt_col, info_col = st.columns([1, 1, 5])
                 for col, kind, label in ((grid_col, 'grid', 'グリッド'), (tt_col, 'tt', 'タイムテーブル')):
                     with col:
                         st.caption(('完成画像' if kind=='grid' else '原本') if p.get('free_flyer') else label)
                         image = p['images'].get(kind)
                         if image: st.image(image, width=100)
+                        elif p.get('preview_status') in ('held', 'check'): st.caption('確認待ち')
                         else: st.caption('プレビュー未保存')
                 with info_col:
                     st.caption(f"{p['event_date']} · #{p['id']}")

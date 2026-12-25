@@ -1,16 +1,65 @@
 """Small watermarked snapshots in existing project JSON; no rendering on browse."""
 import base64
+import hashlib
 import io
 import json
+import logging
+import re
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
-from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont
+
+from services import artist_automation, artist_web as web
 
 KEY = '_project_preview'
+_VERSION = 2
+_REGENERATE = 'アー写の根拠または画像が変わりました。素材を確認してフライヤーを再生成してください。'
+_LOG = logging.getLogger(__name__)
 
 
 class OutputStorageError(ValueError):
-    """Original uploads failed before any project transaction began."""
+    """Publication stopped before writing the project. Safe to retry."""
+
+
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _object(raw):
+    if isinstance(raw, str):
+        raw = json.loads(raw)
+    if not isinstance(raw, dict):
+        raise ValueError('保存データを確認できません。')
+    return raw
+
+
+def source_signature(settings):
+    """Bind the render to its photo overrides and the exact corresponding research rows."""
+    settings = _object(settings)
+    photos = settings.get('artist_photos', {})
+    if not isinstance(photos, dict):
+        raise ValueError(_REGENERATE)
+    evidence = {}
+    for name, path in photos.items():
+        if not isinstance(name, str) or not isinstance(path, str):
+            raise ValueError(_REGENERATE)
+        if path.startswith('artist_research/'):
+            record = _object(settings.get(artist_automation.META, {})).get(name)
+            evidence[name] = _digest(record)
+    return dict(photos=dict(photos), evidence=evidence, validator=web.VERSION if evidence else None)
+
+
+def sources_current(settings, signature):
+    """Recheck automatic inputs at each publication boundary, never cache a grant."""
+    try:
+        settings = _object(settings)
+        if signature != source_signature(settings):
+            return False
+        return not signature['evidence'] or artist_automation.render_evidence_current(settings)
+    except Exception:
+        _LOG.warning('Could not revalidate preview sources')
+        return False
 
 
 def thumbnail(source):
@@ -33,21 +82,79 @@ def thumbnail(source):
     return base64.b64encode(out.getvalue()).decode('ascii')
 
 
-def snapshot(images):
+def _png(source):
+    if isinstance(source, bytes):
+        with Image.open(io.BytesIO(source)) as image:
+            if image.format != 'PNG':
+                raise ValueError('原寸画像はPNGで保存してください。')
+            image.verify()
+        return source
+    out = io.BytesIO()
+    source.save(out, 'PNG')
+    return out.getvalue()
+
+
+def snapshot(images, settings=None):
     result = {}
+    hashes = {}
     for kind in ('grid', 'tt'):
         if images.get(kind) is not None:
             try:
-                result[kind] = thumbnail(images[kind])
-            except (OSError, ValueError, UnidentifiedImageError):
+                blob = _png(images[kind])
+                result[kind] = thumbnail(blob)
+                hashes[kind] = hashlib.sha256(blob).hexdigest()
+            except (OSError, ValueError, Image.DecompressionBombError):
                 continue
-    return dict(version=1, generated_at=datetime.now(timezone.utc).isoformat(), images=result) if result else None
+    if not result:
+        return None
+    payload = dict(version=_VERSION, generated_at=datetime.now(timezone.utc).isoformat(),
+                   images=result, png_sha256=hashes,
+                   provenance=source_signature({} if settings is None else settings))
+    payload['checksum'] = _digest(payload)
+    return payload
 
 
-def decode(value):
+def _intact(payload):
+    return (payload.get('version') == _VERSION
+            and payload.get('checksum') == _digest({k: v for k, v in payload.items() if k != 'checksum'}))
+
+
+def _legacy(payload):
+    return (payload.get('version', 1) == 1 and not payload.get('invalidated')
+            and not {'provenance', 'checksum', 'png_sha256'}.intersection(payload))
+
+
+def _authorized(value, settings, *, defer=False):
+    """Return (payload, status) without modifying legacy files or their saved JSON."""
     try:
-        data = json.loads(value) if isinstance(value, str) else value
-        data = (data or {}).get(KEY, {})
+        data = _object(value or {})
+        if KEY not in data:
+            return {}, 'missing'
+        payload = _object(data[KEY])
+        if _legacy(payload):
+            # A legacy filename alone says nothing about the photos it contains.
+            # Only the gallery with an explicit, unambiguous manual record can use it.
+            context = _object(settings)
+            if artist_automation.META in context or source_signature(context)['evidence']:
+                return {}, 'held'
+            return payload, 'manual'
+        if not _intact(payload):
+            return {}, 'held'
+        signature = payload['provenance']
+        if settings is None and not signature['evidence']:
+            settings = {'artist_photos': signature['photos']}
+        context = _object(settings)
+        if signature['evidence'] and defer:
+            return {}, 'check' if signature == source_signature(context) else 'held'
+        if sources_current(context, signature):
+            return payload, 'current'
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {}, 'held'
+
+
+def _decode(data):
+    try:
         images = data.get('images', {})
         result = {}
         for kind in ('grid', 'tt'):
@@ -59,43 +166,78 @@ def decode(value):
                         image.verify()
                         result[kind] = blob
         return result
-    except (ValueError, TypeError, AttributeError, OSError):
+    except (ValueError, TypeError, AttributeError, OSError, Image.DecompressionBombError):
         return {}
 
 
-def prepare(images):
+def decode(value, settings=None):
+    return _decode(_authorized(value, settings)[0])
+
+
+def prepare(images, settings=None):
     """Upload immutable original PNGs only on explicit generation/save, never browse."""
-    import hashlib
     from database import upload_image_to_supabase
+    from services.image_quality import validate_output
     if set(images) != {'grid', 'tt'} or any(images[k] is None for k in ('grid', 'tt')):
         raise ValueError('フライヤーセット2種が揃っていません。')
+    # Check the entire pair before uploading even the first file.
+    try:
+        blobs = {kind: _png(images[kind]) for kind in ('grid', 'tt')}
+        for blob in blobs.values():
+            validate_output(blob)
+    except (OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError) as exc:
+        raise OutputStorageError('完成画像の検品に失敗しました。再生成してください。') from exc
+    payload = snapshot(blobs, settings)
+    if not payload or set(payload['images']) != set(blobs):
+        raise OutputStorageError('プレビューを作成できません。再生成してください。')
+    if not sources_current({} if settings is None else settings, payload['provenance']):
+        raise OutputStorageError(_REGENERATE)
     originals = {}
     for kind in ('grid', 'tt'):
-        source = images[kind]
-        if isinstance(source, bytes):
-            with Image.open(io.BytesIO(source)) as image:
-                if image.format != 'PNG': raise ValueError('原寸画像はPNGで保存してください。')
-                image.verify()
-            blob = source
-        else:
-            out = io.BytesIO(); source.save(out, 'PNG'); blob = out.getvalue()
-        filename = f"project_outputs/{hashlib.sha256(blob).hexdigest()}/{kind}.png"
-        if not upload_image_to_supabase(io.BytesIO(blob), filename):
+        filename = f"project_outputs/{payload['png_sha256'][kind]}/{kind}.png"
+        if not upload_image_to_supabase(io.BytesIO(blobs[kind]), filename):
             raise OutputStorageError('ダウンロード用画像の保管に失敗しました。再度保存してください。')
         originals[kind] = filename
-    payload = snapshot(images)
     payload['originals'] = originals
+    payload.pop('checksum')
+    payload['checksum'] = _digest(payload)
     return payload
 
 
-def downloads(value, project_id):
-    """Return small public download links, without fetching original image bytes."""
-    import re
-    from urllib.parse import urlencode
+def rendered_matches(images, settings, rendered):
+    """Check a cached render locally. Live source verification is a separate step."""
+    try:
+        signature = source_signature(settings)
+        if rendered is None:
+            return not signature['evidence']
+        if not isinstance(rendered, dict):
+            return False
+        if _legacy(rendered):
+            return not signature['evidence']
+        return (_intact(rendered) and rendered.get('provenance') == signature
+                and rendered.get('png_sha256') == {
+                    k: hashlib.sha256(v if isinstance(v, bytes) else _png(v)).hexdigest()
+                    for k, v in images.items()})
+    except (ValueError, TypeError, AttributeError, OSError):
+        return False
+
+
+def prepare_for_settings(images, settings, rendered=None):
+    """Do not relabel a reviewed render with later settings or replacement PNGs."""
+    if not rendered_matches(images, settings, rendered):
+        raise OutputStorageError(_REGENERATE)
+    settings = _object(settings)
+    if not settings.get('artist_photos'):
+        return prepare(images)
+    return prepare(images, settings)
+
+
+def _downloads(payload, project_id):
+    if not payload.get('originals'):
+        return {}
     from database import get_image_url
     try:
-        data = json.loads(value) if isinstance(value, str) else value
-        files = data.get(KEY, {}).get('originals', {})
+        files = payload.get('originals', {})
         return {kind: get_image_url(path) + '?' + urlencode({'download': f'flyer_{project_id}_{kind}.png'})
                 for kind, path in files.items() if kind in ('grid', 'tt') and isinstance(path, str)
                 and re.fullmatch(r'project_outputs/[a-f0-9]{64}/' + kind + r'\.png', path)}
@@ -103,9 +245,19 @@ def downloads(value, project_id):
         return {}
 
 
+def downloads(value, project_id, settings=None):
+    """Issue links only after checking the saved photo sources and PNG references."""
+    return _downloads(_authorized(value, settings)[0], project_id)
+
+
+def preview_card(value, project_id, settings, *, defer=False):
+    """One source check for both thumbnails and both links in this response."""
+    payload, status = _authorized(value, settings, defer=defer)
+    return dict(images=_decode(payload), downloads=_downloads(payload, project_id), preview_status=status)
+
+
 def revision(project):
     """Fingerprint saved settings without generated metadata for safe one-time backfill."""
-    import hashlib
     data = {c.name: getattr(project, c.name) for c in project.__table__.columns}
     flyer = json.loads(data.get('flyer_json') or '{}')
     flyer.pop(KEY, None)
@@ -113,22 +265,33 @@ def revision(project):
     return hashlib.sha256(json.dumps(data, sort_keys=True, default=str, ensure_ascii=False).encode()).hexdigest()
 
 
-def save(project_id, images, expected_revision=None):
+def save(project_id, images, expected_revision=None, *, settings=None):
     """Atomically publish thumbnails + both stored originals after saved-project rendering."""
     from database import SessionLocal
     from repositories import project_repo
-    payload = prepare(images)
     db = SessionLocal()
     try:
-        if expected_revision is not None:
-            from database import TimetableProject
-            project = db.query(TimetableProject).filter_by(id=project_id).with_for_update().first()
-            if project is None or revision(project) != expected_revision:
-                raise ValueError('生成後にプロジェクトが変更されたため保存を止めました。')
-        else:
-            project = project_repo.get_project(db, project_id)
+        project = project_repo.get_project(db, project_id)
+        changed = '生成後にプロジェクトが変更されたため保存を止めました。'
+        if expected_revision is not None and (project is None or revision(project) != expected_revision):
+            raise ValueError(changed)
         if project is None:
             return False
+        raw = getattr(project, 'settings_json', None)
+        try:
+            saved = _object(raw if raw is not None else {})
+        except ValueError as exc:
+            raise OutputStorageError('保存済みの素材情報を確認できないため、画像を保管できません。') from exc
+        if settings is not None and source_signature(settings) != source_signature(saved):
+            raise ValueError(changed)
+        # Release the read transaction during verification and immutable uploads.
+        db.rollback()
+        # This path publishes a fresh DB render, not a cached production package.
+        payload = prepare(images, saved) if saved.get('artist_photos') else prepare(images)
+        db.refresh(project, with_for_update=True)
+        if (getattr(project, 'settings_json', None) != raw
+                or expected_revision is not None and revision(project) != expected_revision):
+            raise ValueError(changed)
         data = json.loads(project.flyer_json or '{}')
         data[KEY] = payload
         project.flyer_json = json.dumps(data, ensure_ascii=False)

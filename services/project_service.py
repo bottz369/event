@@ -289,19 +289,33 @@ def get_project_flyer_view(project_id: int) -> Optional[ProjectView]:
 
 @_cache_data(ttl=15)
 def list_project_cards():
-    """Browse saved thumbnails without generating images or loading artists."""
-    from services.project_previews import decode, downloads
+    """Cache manual previews only. Automatic photo checks are per explicit request."""
+    from services.project_previews import preview_card
     from services.free_flyer import is_project as is_free_project
     db = SessionLocal()
     try:
         projects = project_repo.list_projects(db)
         return [dict(id=p.id, title=p.title, subtitle=p.subtitle or '',
                      event_date=str(p.event_date or ''), venue=p.venue_name or '',
-                     images=decode(p.flyer_json), downloads=downloads(p.flyer_json, p.id),
+                     **preview_card(p.flyer_json, p.id, getattr(p, 'settings_json', None), defer=True),
                      free_flyer=is_free_project(p.flyer_json))
                 for p in sorted(projects, key=lambda p:(str(p.event_date or ''), p.id), reverse=True)]
     finally:
         db.close()
+
+
+def get_project_preview(project_id):
+    """Read the latest pair, releasing the DB connection before checking sources."""
+    from services.project_previews import preview_card
+    db = SessionLocal()
+    try:
+        project = project_repo.get_project(db, project_id)
+        if project is None:
+            return dict(images={}, downloads={}, preview_status='missing')
+        flyer, settings = project.flyer_json, project.settings_json
+    finally:
+        db.close()
+    return preview_card(flyer, project_id, settings)
 
 
 def project_pdf_exports(project_id):

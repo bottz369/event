@@ -135,6 +135,10 @@ def build_draft_from_intake(data: dict, event_type=None, project_id=None) -> Pro
     artists = [str(a) for a in (data.get("artists") or []) if str(a).strip()]
 
     et = event_type or data.get("event_type")
+    settings = {"tt_font": "keifont.ttf", "grid_font": "keifont.ttf", "tt_columns": 2}
+    source = "explicit" if event_type else data.get("_event_type_source")
+    if et and source in ("explicit", "official"):
+        settings["_event_type_source"] = source
 
     # flyer_json は apply_draft がマージするので、こちらが持つキーだけを載せる
     # (フォント・位置など見た目のキーには触らない)。
@@ -158,7 +162,7 @@ def build_draft_from_intake(data: dict, event_type=None, project_id=None) -> Pro
         ticket_notes=notes,
         free_texts=free_texts,
         # settings_json は apply_draft が丸ごと置き換えるので、アプリ既定に合わせて明示する
-        settings={"tt_font": "keifont.ttf", "grid_font": "keifont.ttf", "tt_columns": 2},
+        settings=settings,
         grid_settings={"order": artists},
         flyer_settings=flyer_settings,
     )

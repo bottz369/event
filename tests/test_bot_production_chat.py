@@ -37,7 +37,8 @@ def isolated(monkeypatch):
     push=Mock(return_value=True);monkeypatch.setattr(chat.transport,'_push',push)
     monkeypatch.setattr(chat.transport,'_credentials',lambda:('key','owner','owner'))
     monkeypatch.setattr(chat.transport,'_spawn',lambda work:tasks.append(work))
-    monkeypatch.setattr(chat,'_render',lambda s:s.update(images={'grid':b'grid','tt':b'tt'},render_ready=True))
+    from checks.image_fixture import preview_pair
+    monkeypatch.setattr(chat,'_render',lambda s:s.update(images=preview_pair(),render_ready=True))
     draft,rows=sample()
     monkeypatch.setattr(production_update,'load_target',lambda pid:dict(draft=deepcopy(draft),rows=deepcopy(rows),revision='rev'))
     yield SimpleNamespace(memory=memory,tasks=tasks,reply=transport.reply_messages,push=push,transport=transport)

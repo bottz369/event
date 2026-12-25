@@ -3,6 +3,7 @@ import io
 import json
 import zipfile
 import os
+import logging
 
 # ★画像座標取得用コンポーネント
 try:
@@ -16,7 +17,8 @@ from utils.text_generator import build_event_summary_text
 from utils.flyer_helpers import format_event_date, format_time_str
 from utils.flyer_generator import create_flyer_image_shadow
 from models.flyer_keys import FLYER_KEY_REGISTRY
-from services import project_service, session_manager, timetable_service, font_service, asset_service, template_service
+from services import project_previews, project_service, session_manager, timetable_service, font_service, asset_service, template_service
+from services.image_quality import validate_output
 
 # ==========================================
 # 設定データの収集関数
@@ -146,6 +148,7 @@ def _flyer_preview_signature():
     from models.event_format import options as event_options
     draft = session_manager.get_draft_project()
     return {
+        "media": project_previews.source_signature(draft.settings) if draft else None,
         "event_format": event_options(draft.settings) if draft else {},
         "flyer": gather_flyer_settings_from_session(),
         "bg": st.session_state.get("flyer_bg_id"),
@@ -163,6 +166,25 @@ def flyer_preview_is_stale():
     return last != _flyer_preview_signature()
 
 
+def _inputs_match(media):
+    # Imported production packages can have finished images only. Any source
+    # actually available for recomposition or the ZIP must match this render.
+    return all(st.session_state.get(f'{k}_preview_sources') == media
+               for k in ('grid', 'tt') if st.session_state.get(f'last_generated_{k}_image') is not None)
+
+
+def _flyer_sources_current():
+    draft = session_manager.get_draft_project()
+    last = st.session_state.get("flyer_last_generated_params") or {}
+    return bool(draft and isinstance(last, dict) and _inputs_match(last.get("media"))
+                and project_previews.sources_current(draft.settings, last.get("media")))
+
+
+def _clear_flyer_results():
+    for key in ("flyer_last_generated_params", "flyer_result_grid", "flyer_result_tt"):
+        st.session_state.pop(key, None)
+
+
 def regenerate_flyer_preview(project_id):
     """保存後の状態からフライヤーセット 2 枚を作り直す。成功で True。
 
@@ -171,31 +193,37 @@ def regenerate_flyer_preview(project_id):
     素材が古いまま合成すると「DL した画像と DB の設定が食い違う」
     という症状1 の再発になる。
     """
+    _clear_flyer_results()
     proj = project_service.get_project_flyer_view(project_id)
-    if proj is None:
+    draft = session_manager.get_draft_project()
+    if proj is None or draft is None or draft.id != project_id:
         st.error("プロジェクトの取得に失敗しました")
         return False
     try:
+        if not _inputs_match(project_previews.source_signature(draft.settings)):
+            raise ValueError('アー写が変更されています。グリッドとタイムテーブルを再生成してください。')
+        for variant in ('grid', 'tt'):
+            source = st.session_state.get(f'last_generated_{variant}_image')
+            stamp = st.session_state.get(f'{variant}_preview_sources')
+            if source is None or stamp != project_previews.source_signature(draft.settings):
+                raise ValueError('グリッドとタイムテーブルを再生成してください。')
+            validate_output(source)
         _generate_preview(proj)
+        images = {k: st.session_state.get(f'flyer_result_{k}') for k in ('grid', 'tt')}
+        preview = project_previews.save(project_id, images, settings=draft.settings)
+        if not preview:
+            raise ValueError('保存先のプロジェクトが見つかりません。')
     except Exception as e:
-        st.error(f"フライヤー画像の生成エラー: {e}")
-        return False
-    if not st.session_state.get("flyer_result_grid"):
+        logging.getLogger(__name__).exception('Flyer publication failed for project %s', project_id)
+        _clear_flyer_results()
+        st.error(str(e) if isinstance(e, ValueError) else "フライヤーの生成・保存に失敗しました。再度保存してください。")
         return False
     # 素材(grid / TT)の生成パラメータも含めた署名を残す。以後これと
     # 現在の設定を比べて「保存済みの画像かどうか」を判定する。
     st.session_state.flyer_last_generated_params = _flyer_preview_signature()
-    from services import project_previews
-    try:
-        preview = project_previews.save(project_id, dict(grid=st.session_state.flyer_result_grid,
-                                                        tt=st.session_state.get('flyer_result_tt')))
-        draft = session_manager.get_draft_project()
-        if preview and draft and draft.id == project_id:
-            draft.flyer_settings[project_previews.KEY] = preview
-            session_manager.mark_saved()
-        project_service.list_project_cards.clear()
-    except Exception:
-        st.warning('フライヤーは生成できましたが、一覧用プレビューの保存に失敗しました。再度保存してください。')
+    draft.flyer_settings[project_previews.KEY] = preview
+    session_manager.mark_saved()
+    project_service.list_project_cards.clear()
     return True
 
 
@@ -289,6 +317,10 @@ def render_flyer_editor(project_id):
     if st.session_state.get("flyer_click_target") not in move_targets:
         st.session_state["flyer_click_target"] = "subtitle"
 
+    has_images = any(st.session_state.get(f"flyer_result_{k}") is not None for k in ("grid", "tt"))
+    # One fresh check covers this rerun's previews, individual downloads and ZIP.
+    display_images = has_images and _flyer_sources_current()
+
     # ==========================================
     # クリック判定ロジック
     # ==========================================
@@ -328,11 +360,20 @@ def render_flyer_editor(project_id):
 
                 # Phase 2B-1c-①: 座標クリックによる即時 DB commit を廃止。
                 # 編集は session_state に留め、DB 反映は保存ボタン押下時のみ。
-                _generate_preview(proj)
+                if display_images:
+                    _generate_preview(proj)
 
     if HAS_CLICK_COORD:
         process_click_if_exists("coord_grid")
         process_click_if_exists("coord_tt")
+
+    # A click can replace the session images without saving them.
+    if display_images:
+        try:
+            for variant in ('grid', 'tt'):
+                validate_output(st.session_state.get(f'flyer_result_{variant}'))
+        except (ValueError, OSError, TypeError):
+            display_images = False
 
     # ==========================================
     # スタイル編集用UI関数
@@ -572,7 +613,9 @@ def render_flyer_editor(project_id):
         st.caption("画面が狭い場合はこの値を小さくして調整してください")
         st.slider("プレビュー表示幅 (px)", 300, 1000, key="flyer_preview_width")
 
-        if HAS_CLICK_COORD and st.session_state.get("flyer_result_grid"):
+        if has_images and not display_images:
+            st.warning("画像またはアー写の利用条件を確認できません。素材を確認してフライヤーを再生成してください。")
+        if HAS_CLICK_COORD and display_images and st.session_state.get("flyer_result_grid"):
             st.info("👇 画像をクリックして位置調整できます")
             target_key = st.radio("移動させる要素を選択:", list(move_targets.keys()), 
                                   format_func=lambda x: move_targets[x], horizontal=True, key="flyer_click_target")
@@ -580,7 +623,8 @@ def render_flyer_editor(project_id):
         # 保存/生成ボタンはここには無い。保存はワークスペース唯一の
         # 「💾 プロジェクトを保存する」に集約され、フライヤーはその保存ハンドラが
         # grid 画像 → TT 画像 → フライヤー合成の順に作り直す。
-        if flyer_preview_is_stale():
+        stale = display_images and flyer_preview_is_stale()
+        if stale:
             st.warning("変更を保存するとプレビューが更新されます。")
 
 
@@ -588,7 +632,7 @@ def render_flyer_editor(project_id):
         
         # Click coordinates are consumed once, before position widgets are created.
         with t1:
-            if st.session_state.get("flyer_result_grid"):
+            if display_images and st.session_state.get("flyer_result_grid"):
                 if HAS_CLICK_COORD:
                     coords = streamlit_image_coordinates(
                         st.session_state.flyer_result_grid, 
@@ -599,7 +643,7 @@ def render_flyer_editor(project_id):
                 else:
                     st.image(st.session_state.flyer_result_grid, width=st.session_state.flyer_preview_width)
                 
-                if flyer_preview_is_stale():
+                if stale:
                     # 保存値と食い違う画像は配らない(症状1 の再発防止)
                     st.info("変更を保存するとダウンロードできます。")
                 else:
@@ -609,7 +653,7 @@ def render_flyer_editor(project_id):
             else: st.info("プロジェクトを保存するとプレビューが表示されます。")
             
         with t2:
-            if st.session_state.get("flyer_result_tt"):
+            if display_images and st.session_state.get("flyer_result_tt"):
                 if HAS_CLICK_COORD:
                     coords = streamlit_image_coordinates(
                         st.session_state.flyer_result_tt, 
@@ -620,7 +664,7 @@ def render_flyer_editor(project_id):
                 else:
                     st.image(st.session_state.flyer_result_tt, width=st.session_state.flyer_preview_width)
 
-                if flyer_preview_is_stale():
+                if stale:
                     st.info("変更を保存するとダウンロードできます。")
                 else:
                     buf = io.BytesIO()
@@ -663,9 +707,9 @@ def render_flyer_editor(project_id):
             st.markdown("### ファイル一括ダウンロード")
             include_assets = st.checkbox("素材データを含める")
             if st.button("📦 ZIPファイルを生成", type="primary"):
-                if not st.session_state.get("flyer_result_grid"):
+                if not display_images or not st.session_state.get("flyer_result_grid"):
                     st.error("先にプロジェクトを保存してください。")
-                elif flyer_preview_is_stale():
+                elif stale:
                     st.error("未保存の変更があります。保存してからZIPを作成してください。")
                 else:
                     try:
@@ -681,10 +725,12 @@ def render_flyer_editor(project_id):
                             zip_file.writestr("Event_Outline.txt", summary_text)
                             if include_assets:
                                 if st.session_state.get("last_generated_grid_image"):
+                                    validate_output(st.session_state.last_generated_grid_image)
                                     buf = io.BytesIO()
                                     st.session_state.last_generated_grid_image.save(buf, format="PNG")
                                     zip_file.writestr("Source_Grid_Transparent.png", buf.getvalue())
                                 if st.session_state.get("last_generated_tt_image"):
+                                    validate_output(st.session_state.last_generated_tt_image)
                                     buf = io.BytesIO()
                                     st.session_state.last_generated_tt_image.save(buf, format="PNG")
                                     zip_file.writestr("Source_Timetable_Transparent.png", buf.getvalue())

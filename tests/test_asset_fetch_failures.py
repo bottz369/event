@@ -356,7 +356,7 @@ def test_service_grid_aggregates_failures(monkeypatch):
         if failures is not None:
             failures.append({"kind": "artist_photo", "name": "A", "url": "u", "reason": "fetch_failed"})
         from PIL import Image
-        return Image.new("RGBA", (4, 4))
+        return Image.new("RGBA", (4, 4), "navy")
 
     monkeypatch.setattr(gs, "_render_grid_image_for_project",
                         lambda pid, failures=None: _fake_generate(None, None, failures=failures))
@@ -370,7 +370,7 @@ def test_service_grid_without_failures_arg(monkeypatch):
     """★failures=None(既定)でも従来どおり動く。"""
     from PIL import Image
     monkeypatch.setattr(gs, "_render_grid_image_for_project",
-                        lambda pid, failures=None: Image.new("RGBA", (4, 4)))
+                        lambda pid, failures=None: Image.new("RGBA", (4, 4), "navy"))
     assert gs.render_grid_png_for_project(1) is not None
 
 
@@ -381,12 +381,12 @@ def test_service_flyer_merges_inner_and_asset_failures(monkeypatch):
     def _inner(pid, failures=None):
         if failures is not None:
             failures.append({"kind": "artist_photo", "name": "A", "url": "u", "reason": "fetch_failed"})
-        return Image.new("RGBA", (4, 4))
+        return Image.new("RGBA", (4, 4), "navy")
 
     def _compose(main_source=None, failures=None, **kwargs):
         if failures is not None:
             failures.append({"kind": "flyer_bg", "name": None, "url": "b", "reason": "fetch_failed"})
-        return (Image.new("RGBA", (4, 4)), {})
+        return (Image.new("RGBA", (4, 4), "navy"), {})
 
     monkeypatch.setattr(gs, "_render_grid_image_for_project", _inner)
     monkeypatch.setattr(gs, "create_flyer_image_shadow", _compose)

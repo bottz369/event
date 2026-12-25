@@ -41,23 +41,6 @@ def regenerate_grid_preview():
         return False
 
     order = list(st.session_state.get("grid_order") or [])
-    # #4: 未登録の名前も枠として残す(黒プレースホルダで可視化)。
-    # repo 直呼びをやめ service を通す(3層規律)。
-    _unresolved = []
-    from services.comingsoon import resolve_public_artists
-    from services.project_media import render_with
-    project_draft = session_manager.get_draft_project()
-    photos = project_draft.settings.get('artist_photos') if project_draft else None
-    target_artists = render_with(photos, resolve_public_artists, order, session_manager.get_draft_rows(), failures=_unresolved)
-    if not target_artists:
-        st.warning("表示するアーティストデータがありません。")
-        return False
-    if _unresolved:
-        st.warning(
-            "アー写が未登録の出演者がいます(黒い枠で表示されます): %s"
-            % "、".join(f["name"] for f in _unresolved)
-        )
-
     font_service.ensure_font_available(st.session_state.grid_font)
 
     try:
@@ -78,15 +61,36 @@ def regenerate_grid_preview():
         abs_font_path = os.path.join(
             os.path.abspath(FONT_DIR), st.session_state.grid_font
         )
-        img = render_with(photos, generate_grid_image,
-            target_artists,
-            IMAGE_DIR,
-            font_path=abs_font_path,
-            row_counts=parsed_counts or None,
-            is_brick_mode=is_brick,
-            alignment=align_val,
-            **({'photo_offsets': photo_offsets} if photo_offsets else {}),
-        )
+        from services.image_quality import validate_output
+        from services.project_media import render_context
+        with render_context(draft.settings if draft else None):
+            # #4: 未登録の名前も枠として残す(黒プレースホルダで可視化)。
+            # resolve_public_artists calls resolve_artists_in_order() after masking.
+            _unresolved = []
+            from services.comingsoon import resolve_public_artists
+            target_artists = resolve_public_artists(
+                order, session_manager.get_draft_rows(), failures=_unresolved,
+            )
+            if not target_artists:
+                st.warning("表示するアーティストデータがありません。")
+                return False
+            if _unresolved:
+                st.warning(
+                    "アー写が未登録の出演者がいます(黒い枠で表示されます): %s"
+                    % "、".join(f["name"] for f in _unresolved)
+                )
+
+            img = generate_grid_image(
+                target_artists,
+                IMAGE_DIR,
+                font_path=abs_font_path,
+                row_counts=parsed_counts or None,
+                is_brick_mode=is_brick,
+                alignment=align_val,
+                **({'photo_offsets': photo_offsets} if photo_offsets else {}),
+            )
+        if img is not None:
+            validate_output(img)
     except Exception as e:
         st.error(f"アー写グリッド画像の生成エラー: {e}")
         return False
@@ -95,7 +99,9 @@ def regenerate_grid_preview():
         st.error("アー写グリッド画像の生成に失敗しました")
         return False
 
+    from services.project_previews import source_signature
     st.session_state.last_generated_grid_image = img
+    st.session_state.grid_preview_sources = source_signature(draft.settings if draft else {})
     st.session_state.grid_last_generated_params = {
         "order": order,
         "row_counts": st.session_state.grid_row_counts_str,
@@ -315,8 +321,11 @@ def render_grid_page():
             # ハンドラが保存後の状態から作り直す。レンダー毎の自動生成は禁止
             # (罠16 / Phase 3 stop-autogen)。
             _grid_img = st.session_state.get("last_generated_grid_image")
+            from services.project_previews import sources_current
             if not _grid_img:
                 st.info("プロジェクトを保存するとプレビューが表示されます。")
+            elif not draft or not sources_current(draft.settings, st.session_state.get('grid_preview_sources')):
+                st.warning("アー写の確認が必要です。再生成してください。")
             elif st.session_state.get("grid_last_generated_params") != current_params:
                 st.caption("👇 直近に保存したときのプレビュー")
                 st.warning("変更を保存するとプレビューが更新されます。")
@@ -346,12 +355,14 @@ def generate_grid_image_buffer(artists, cols, rows, font_path, alignment, layout
 
         from services.project_media import render_with
         draft = session_manager.get_draft_project()
-        img = render_with(draft.settings.get('artist_photos') if draft else None, generate_grid_image,
+        img = render_with(draft.settings if draft else None, generate_grid_image,
             artists, IMAGE_DIR, 
             font_path=font_path, 
             row_counts=parsed_counts, is_brick_mode=is_brick, alignment=align_val
         )
         if img:
+            from services.image_quality import validate_output
+            validate_output(img)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             buf.seek(0)
