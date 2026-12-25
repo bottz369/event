@@ -175,7 +175,7 @@ def open_background(data):
 
 @draft_render
 def render_package(draft,rows,background=None,logo=None,template=None,preserve_layout=False,anchors=None,
-                   *, subtitle_added=False):
+                   *, subtitle_added=False, removed_subtitle=None):
     """Render both finished variants through existing renderers, without any persistence."""
     from services import font_service,event_format_service,production_layout as layout
     from logic_grid import generate_grid_image
@@ -195,8 +195,12 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
                   and not (project.flyer_settings.keys() - metadata_only))
     if initialize:
         preserve_layout = False
-    restore_baselines = (preserve_layout and not anchors and template is None
-                         and (subtitle_added or previews.added_subtitle(project, rows)))
+    previous_text = None
+    if preserve_layout and not anchors and template is None:
+        if subtitle_added or previews.added_subtitle(project, rows):
+            previous_text = ''
+        elif not project.subtitle:
+            previous_text = removed_subtitle or previews.removed_subtitle(project)
     if template is not None:
         from services.production_templates import apply
         project=apply(project,rows,template)
@@ -291,9 +295,9 @@ def render_package(draft,rows,background=None,logo=None,template=None,preserve_l
         if preserve_layout:
             # A reopened project may lack the chat's in-memory anchors. Use
             # the proven old text flow, not a reset of the user's positions.
-            if restore_baselines and not anchors:
+            if previous_text is not None and not anchors:
                 _, anchors = create_flyer_image_shadow(
-                    **{**args, 'subtitle_text': '', 'main_source': None, 'failures': None})
+                    **{**args, 'subtitle_text': previous_text, 'main_source': None, 'failures': None})
             if anchors and not anchors_applied:
                 # Text glyph height participates in the legacy vertical flow. Hold
                 # unrequested blocks at their previous baselines while preserving

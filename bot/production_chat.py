@@ -101,6 +101,9 @@ def _status(state):
         item = state['pending'][0]
         label = item.get('artist') or {'logo': 'メインロゴ', 'background': '背景', 'partner_logo': '追加ロゴ'}.get(item['kind'], '画像')
         return [_controls(state, f'「{label}」の画像を次に送ってください。透過PNGは「ファイル」で送信できます。\n画像待ちを取り消す場合は「画像待ちを解除」と送信してください。')]
+    if state.get('held_assets'):
+        roles = '・'.join('背景' if k == 'background' else 'ロゴ' for k in state['held_assets'])
+        return [_controls(state, f'「{roles}」を取得できなかったため画像を保留しています。素材を再指定してください。')]
     if state.get('result'):
         # The existing review formatter may change; facts remain available independently.
         event = state['result']['event']
@@ -147,7 +150,11 @@ def _status(state):
                 or not project_previews.sources_current(draft.settings, signature)):
             return False
         if state['project_id'] and state.get('baseline'):
-            production_update.ensure_current(state['project_id'], state['baseline'])
+            stamp = draft.flyer_settings.get(project_previews.KEY)
+            if state.get('saved') and isinstance(stamp, dict) and stamp.get('project_id'):
+                production_update.ensure_current(state['project_id'], state['baseline'], saved_preview=stamp)
+            else:
+                production_update.ensure_current(state['project_id'], state['baseline'])
         return project_previews.package_source(current) == reviewed
 
     try:
@@ -208,6 +215,9 @@ def _render(state):
     from services import production_service, asset_service
     current = state['current']
     state['render_ready'] = False
+    if state.get('held_assets'):
+        state['images'] = {}
+        return
     draft = current['draft']
     for kind, key in (('background', 'bg_id'), ('logo', 'logo_id')):
         if current.get(kind) is None and draft.flyer_settings.get(key):
@@ -218,7 +228,8 @@ def _render(state):
         package = production_service.render_package(
             draft, current['rows'], current.get('background'), current.get('logo'),
             template=template, preserve_layout=has_layout and template is None,
-            anchors=current.get('anchors'), subtitle_added=current.get('subtitle_added', False))
+            anchors=current.get('anchors'), subtitle_added=current.get('subtitle_added', False),
+            removed_subtitle=current.get('removed_subtitle'))
     state['current'] = {k: package[k] for k in ('draft', 'rows', 'background', 'logo')}
     state['current']['anchors']=package['metadata'].get('grid')
     state['images'] = package['images']
@@ -370,6 +381,7 @@ def _attach(state, message, config, supplied=None):
     else:
         kind = pending['kind']
         current[kind] = data
+        state['held_assets'] = [k for k in state.get('held_assets', []) if k != kind]
         current['draft'].flyer_settings['bg_id' if kind == 'background' else 'logo_id'] = 0
     state['pending'].pop(0)
     _render(state)
@@ -420,7 +432,7 @@ def _assign_photo(state, text):
 
 
 def _edit(state, text, user, config):
-    from services import production_edits, image_studio
+    from services import production_edits
     current = state['current']
     if _assign_photo(state,text):return
     if not current:
@@ -438,12 +450,32 @@ def _edit(state, text, user, config):
     if not plan['operations']:
         state['notice'] = plan['summary']
         return
+    selected = {op.get('key') for op in plan['operations'] if isinstance(op, dict)
+                and op.get('op') == 'asset' and op.get('key') in ('background', 'logo')}
+    try:
+        _apply_plan(state, current, text, user, config, plan, selected)
+    except Exception:
+        if selected:
+            _hold_selection(state, selected)
+        raise
+
+
+def _hold_selection(state, selected):
+    state.update(images={}, render_ready=False,
+                 held_assets=sorted(set(state.get('held_assets', [])) | selected))
+
+
+def _apply_plan(state, current, text, user, config, plan, selected):
+    from services import production_edits, image_studio
     draft, rows, pending = production_edits.apply(current['draft'], current['rows'], plan['operations'])
+    state['held_assets'] = [k for k in state.get('held_assets', []) if k not in selected]
     _remember(state)
     # apply() discards the stale preview. Retain only the fact needed to
     # measure the previous text flow when no live layout anchors survived.
     state['current'] = dict(draft=draft, rows=rows, background=current.get('background'),
                             logo=current.get('logo'), anchors=current.get('anchors'),
+                            removed_subtitle=None if draft.subtitle else (
+                                current['draft'].subtitle or current.get('removed_subtitle')),
                             subtitle_added=bool(draft.subtitle and
                                                 (not current['draft'].subtitle or current.get('subtitle_added'))))
     state['pending'] = [p for p in pending if p['kind'] != 'generate_background' and 'attachment' not in p]
@@ -462,11 +494,11 @@ def _edit(state, text, user, config):
                 data = image_studio.generate_background(item['prompt'], '指示に合わせる', *transport._credentials())
                 state['bg_cache'] = dict(hash=digest, data=data)
             state['current']['background'] = state['bg_cache']['data']
+            state['held_assets'] = [k for k in state.get('held_assets', []) if k != 'background']
             draft.flyer_settings['bg_id'] = 0
             _checkpoint(user, config, state)
     # An explicit selection requests the current object, even if its ID
     # did not change. _render reloads it before enabling save or handoff.
-    selected = {op['key'] for op in plan['operations'] if op['op'] == 'asset'}
     for kind, key in (('background','bg_id'), ('logo','logo_id')):
         asset_id = draft.flyer_settings.get(key)
         if asset_id and (kind in selected or asset_id != current['draft'].flyer_settings.get(key)):
@@ -523,7 +555,7 @@ def _run(user, config, state, action, payload):
             from services.production_update import load_target
             baseline = load_target(int(payload))
             state.update(project_id=int(payload), baseline=baseline['revision'], current=dict(draft=baseline['draft'], rows=baseline['rows']),
-                         images={}, history=[], redo=[], saved=True, pending=[], result=None, questions=[], overview='', document='', save_token='', uncertain=False)
+                         images={}, history=[], redo=[], saved=True, held_assets=[], pending=[], result=None, questions=[], overview='', document='', save_token='', uncertain=False)
             _render(state)
         elif action == 'list':
             from services.event_service import list_recent_events
@@ -589,11 +621,16 @@ def _run(user, config, state, action, payload):
             messages.insert(0, _text(notice))
         transport._push(user, messages, config)
     except Exception as exc:
+        held = state.get('held_assets') if action == 'edit' and not completed else None
         if completed or state.get('uncertain') or (action=='save' and state.get('saved')):
             state.update(busy=False, interrupted=False)
         else:
             cache = state.get('bg_cache', {})
             state.clear(); state.update(before); state.update(busy=False, interrupted=False, bg_cache=cache)
+        if held:
+            # The rollback restores editable data, never availability of an
+            # asset whose selection failed. Persist the hold across resume.
+            _hold_selection(state, set(held))
         if action == 'save' and not state.get('uncertain') and not completed:
             state.update(images={}, render_ready=False)
         try:
@@ -601,6 +638,8 @@ def _run(user, config, state, action, payload):
         except store.StoreUnavailable:
             pass
         error = str(exc) if isinstance(exc, ValueError) else '処理を完了できませんでした。「確認」で状態を確認してください。'
+        if held:
+            error = '選択した素材で画像を作成できませんでした。背景・ロゴを確認し、もう一度指定してください。'
         transport._push(user, [_text(error)], config)
     finally:
         with LOCK:

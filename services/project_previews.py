@@ -158,6 +158,22 @@ def added_subtitle(draft, rows):
             and render_source(original, saved['rows']) == stamp['render_source'])
 
 
+def removed_subtitle(draft):
+    """Recover only the previous text for remeasurement of a saved layout."""
+    stamp = draft.flyer_settings.get(KEY)
+    if (draft.subtitle or not draft.id or not isinstance(stamp, dict)
+            or stamp.get('project_id') != draft.id or not _intact(stamp)
+            or stamp.get('empty_subtitle_offsets') is not None):
+        return None
+    from services.production_update import load_target
+    saved = load_target(draft.id)
+    original = saved['draft']
+    if (original.subtitle and original.flyer_settings.get(KEY) == stamp
+            and render_source(original, saved['rows']) == stamp.get('render_source')):
+        return original.subtitle
+    return None
+
+
 def artwork_source(background, logo):
     return [hashlib.sha256(blob).hexdigest() if blob else None for blob in (background, logo)]
 
@@ -594,7 +610,11 @@ def delivery_source(project_id):
         settings = _DeliverySettings(_object(project.settings_json or '{}'))
         from services.free_flyer import KEY as free_key
         from models.event_format import options
-        settings.grid_only = (free_key in _object(project.flyer_json or '{}')
+        flyer = _object(project.flyer_json or '{}')
+        # The editor revision intentionally excludes generated fields. Bind
+        # private output separately, from this very same read of the project.
+        settings.publication = _digest(flyer.get(KEY))
+        settings.grid_only = (free_key in flyer
                               or not rows and not options(settings).get('enabled'))
         return fingerprint(project, rows), settings
 

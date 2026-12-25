@@ -172,9 +172,10 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
                 check_live()
         readback()
         check_local()
+        published = None
         if finalize is not None:
             # Project save rechecks the entire source inside its transaction.
-            finalize(originals)
+            published = finalize(originals)
             check_local()
             if not ticket:
                 readback()
@@ -184,7 +185,10 @@ def stage(transport, images, project_id, variants, current, *, automatic=False, 
             raise DeliveryHeld(UPLOAD)
         check_live()
         if ticket:
-            ticket.commit()
+            if isinstance(published, dict):
+                ticket.commit(publication=published)
+            else:
+                ticket.commit()
             if not ticket.current():
                 raise DeliveryHeld(RECHECK)
         check_local()

@@ -124,6 +124,7 @@ class EvidencePage(HTMLParser):
                         self._assets.setdefault(ancestor, set()).add(url)
         self.blocks = []
         self._index_content(self.root, ())
+        self._term_labels = self._index_term_labels()
         self.groups = self._groups()
         self.primary = self._primary_names()
         self._profiles = [g for g in self.groups if key(g.get('name')) in self.primary]
@@ -475,6 +476,41 @@ class EvidencePage(HTMLParser):
     def _card(self, node):
         return next((p for p in self.ancestors(node) if p.tag in SCOPES), self.root)
 
+    def _index_term_labels(self):
+        """Bind adjacent definitions and row labels for vetoes, never for grants."""
+        labels = {}
+        for parent in self.nodes:
+            if parent.tag not in {'dl', 'tr', 'div'}:
+                continue
+            subject = ''
+            for child in parent.children:
+                if isinstance(child, str) or not self.visible(child):
+                    continue
+                if parent.tag == 'tr':
+                    if child.tag not in {'td', 'th'}:
+                        continue
+                    if not subject:
+                        subject = key(self.raw(child))
+                    else:
+                        labels[child] = subject
+                elif child.tag == 'dt':
+                    subject = key(self.raw(child))
+                elif child.tag == 'dd' and subject:
+                    labels[child] = subject
+                else:
+                    subject = ''
+        return labels
+
+    def _photo_term(self, ancestors, clause):
+        """A specific subject outranks a neighbouring logo heading or icon."""
+        label = next((self._term_labels[n] for n in ancestors if n in self._term_labels), '')
+        subject = label + clause
+        if not ((label and _mentions_photos(label)) or any(a in subject for a in self._aliases)):
+            return False
+        if _other_only(subject) and not _exclusive_material(subject):
+            return False
+        return restricted(clause) or bool(label and TERMS_TOPIC.search(subject))
+
     def _separate_material(self, owner, headings, clause):
         """An image is not a scope boundary unless it identifies a different asset."""
         if owner is None or len(self._assets[owner]) != 1:
@@ -561,6 +597,15 @@ class EvidencePage(HTMLParser):
                     if (not restricted(clause) or _unrelated_notice(clause)
                             or PERMISSION.fullmatch(clause.replace('、', ''))):
                         continue
+                    chain = tuple(self.ancestors(node))
+                    if self._photo_term(chain, clause):
+                        return True
+                    # A standalone instruction in a labelled logo cell is local.
+                    # Do not let that label hide any compound or wider notice.
+                    label = next((self._term_labels[n] for n in chain if n in self._term_labels), '')
+                    if label == 'ロゴ' and (_LOCAL_RULE.fullmatch(clause) or re.fullmatch(
+                            r'事前申請が必要(?:です)?', clause)):
+                        continue
                     # A bare English image label describes a subject, not a term.
                     if (_rights_axes(clause) == {'asset'} and not TERMS_TOPIC.search(clause)
                             and not any(r.search(clause) for r in (LIMIT, REVOCATION, REFUSAL))):
@@ -595,6 +640,9 @@ class EvidencePage(HTMLParser):
                 refers_back = REFERS_TO_GRANT.search(context)
                 # Scope the text, not merely the nearest <img>. Page-wide
                 # terms and notices naming this act cross all card boundaries.
+                if self._photo_term(ancestors, clause) and not _unrelated_notice(clause):
+                    yield block, clause, local, headings, True
+                    continue
                 if owner not in parents and not re.search(GLOBAL_TERMS, context):
                     if self._separate_material(owner, headings, clause):
                         continue
@@ -761,8 +809,8 @@ class EvidencePage(HTMLParser):
 
 PERMISSION = re.compile(r'(?:(.{1,140}?)(?:は|を|:|について))?'+PURPOSE+r'(?:(.{1,140}?)を)?'+ALLOW)
 DIRECT_GRANT = re.compile(
-    r'([^、。;]{1,140}?)(?:は|を|の(?=(?:イベント|公演)(?:の)?告知への))'
-    r'(?:イベント|公演)(?:の)?告知(?:に|用に|への)'
+    r'([^、。;]{1,140}?)(?:(?:は|を|の(?=(?:イベント|公演)(?:の)?告知への))'
+    r'(?:イベント|公演)(?:の)?告知(?:に|用に|への|のために)|の告知フライヤーへの(?=掲載を))'
     r'(?:使えます|お使いいただけます|(?:ご)?自由にお使いください|掲載を許可します|'
     r'(?:使用|利用)(?:を許可します|して(?:いただいて)?構いません))')
 PROFILE_DESCRIPTION = re.compile(
@@ -771,7 +819,7 @@ PROFILE_DESCRIPTION = re.compile(
 
 
 def _mentions_photos(text):
-    return bool(re.search(PHOTO+r'|写真|画像|宣材|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
+    return bool(re.search(PHOTO+r'|写真|画像|宣材|集合カット|集合ビジュアル|(?:全(?:ての)?|本|この|当該)素材', re.sub(OTHER, '', text)))
 
 
 # Scope can move to other photos without repeating a noun, including in
@@ -798,11 +846,13 @@ _NEW_SUBJECT = re.compile(
 # *complete* coordinated requirements can inherit its scope. A line break
 # or whitespace may disappear during HTML normalization.
 _RULING = re.compile(r'可(?:能)?|要|禁止|自由|厳禁|必須|ok|ng|ます|です|できる|認める|無償')
-_CLAUSE_BREAK = re.compile(r'[、,/・:―—–(【「]+')
+_CLAUSE_BREAK = re.compile(r'(?:[、,/:―—–(【「※|\[]|・(?!転載))+')
 _LOCAL_RULE = re.compile(
     r'(?:ただし、?)?(?:ロゴの)?'
     r'(?:(?:クレジット(?:表記)?|出典明記|事前申請|撮影者(?:名)?の明記)(?:必須|が必要)|'
-    r'要クレジット|(?:加工|転載|使用|掲載|利用|複製|配布)(?:は|を|も)?禁止)(?:です)?')
+    r'(?:クレジット(?:表記)?|出典明記)をお願いします|要(?:クレジット|事前相談)|'
+    r'(?:加工(?:・転載)?|転載|使用|掲載|(?:商用)?利用|複製|配布|色変更|縦横比の変更)'
+    r'(?:は|を|も)?(?:禁止|不可|可(?:能)?|できません))(?:です)?')
 
 
 def _changes_subject(text):
@@ -837,9 +887,9 @@ def _broader_scope(text):
 # after an explicitly bound subject, then check the entire remaining text.
 _LOCAL_QUALIFIER = re.compile(
     r'^(?:の(?:利用|使用|掲載))?(?:は|を|については|に関しては)、?'
-    r'(?:(?:主催者)?(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|youtube|紙面|会報|新聞|地方紙|テレビ|雑誌|'
-    r'ラジオ|パンフレット|フライヤー?|(?:告知用)?チラシ|ポスター|印刷物|紙媒体)|'
-    r'来場者|(?:弊社|当社)社員|記者会見|販売促進目的|公演前日|初日|'
+    r'(?:(?:主催者|自社)?(?:公式)?(?:サイト|ホームページ|ウェブサイト|webサイト|sns|line|youtube|紙面|会報|新聞|地方紙|テレビ|雑誌|'
+    r'ラジオ|広報誌|(?:電子)?パンフレット|フライヤー?|(?:公演|告知用)?チラシ|ポスター|印刷物|紙媒体)|'
+    r'来場者|出演者本人|会場内|(?:弊社|当社)社員|記者会見|販売促進目的|公演前日|初日|'
     r'(?:有料|一般|ファンクラブ|報道|運営|制作|主催)?(?:会員|関係者|本人|主催者|スタッフ|所属事務所|報道機関)|'
     r'(?:イベント|公演)?(?:報道|取材|告知|宣伝|広報)(?:用|目的)?|'
     r'[月火水木金土日]曜日|平日|休日|土日(?:祝日?)?|午[前後]中?|(?:公演)?当日|公演日|[0-9]{1,2}月[0-9]{1,2}日)'
@@ -889,6 +939,7 @@ def _unrelated_notice(text):
     # A complete ticket-sales announcement (including press admissions)
     # is independent of press-photo licensing. Never consume a suffix.
     if re.fullmatch(
+            r'チケット代に(?:は)?ドリンク代が含まれません|'
             r'(?:本日(?:分)?の?)?(?:(?:前売り?券|当日券|(?:優先)?入場券|チケット)の?(?:販売|受付|予約)|'
             r'(?:入場)?整理券の?(?:配布|配付|受付))(?:を|は|が)?(?:すでに|既に)?'
             r'(?:中止|終了|停止|完売)(?:いたしました|致しました|しました|となりました|です)?|'
@@ -920,13 +971,15 @@ def _clauses(text):
 # ending between those nouns. Only full sentences can waive a requirement.
 DATE_TERM = r'(?:(?:告知|掲載|公開|情報)?解禁日|(?:掲載|使用|利用|有効|配布)期限)'
 WAIVER = re.compile(
+    r'(?:our|the)(?:approval|permission)for(?:these|the)(?:photos|portraits|images)hasnotbeenwithdrawn\.?|'
     r'(?:ただし、?)?'
-    r'(?:(?:写真|画像|アー写)の(?:ご)?(?:使用|利用|掲載)(?:には?|に際して|にあたって)?)?'
+    r'(?:(?:写真|画像|アー写)の?(?:ご)?(?:使用|利用|掲載)(?:には?|に際して|にあたって|にあたり|時の)?)?'
     r'(?:(?:(?:クレジット|撮影者(?:名|の氏名)?)(?:の)?(?:表記|記載|表示|明記)?|'
     r'(?:事前の?)?ご?(?:相談|承諾|承認|連絡|申請|許可|許諾|一報))'
     r'(?:(?:は|が)?(?:一切)?(?:不要|任意)(?:です)?|(?:の)?(?:は|が)?(?:一切)?必要(?:は|が)?(?:ありません|ございません))|'
     r'(?:写真|画像|アー写)の?(?:使用|利用|掲載)時に(?:クレジット|撮影者名)を'
     r'(?:記載|表記|明記)する必要(?:は|が)ありません|'
+    r'(?:アー写|宣材写真|集合写真)は無償でご(?:利用|使用)いただけます|'
     + DATE_TERM + r'(?:(?:や|・|と|、)' + DATE_TERM + r')*(?:は|が)(?:一切)?(?:ありません|ございません|なし)|'
     r'(?:トリミング|リサイズ|サイズ変更)(?:も|は)(?:自由です|自由にできます|可能です|okです))')
 
@@ -973,8 +1026,11 @@ _EN_SCOPE = re.compile(
     r'portraits?|likeness(?:es)?|photos?|pictures?|images?|'
     r'rights?(?:to|for|are|is)|permissions?|authori[sz]ations?|approvals?|licen[cs]es?')
 _EN_STOP = re.compile(
-    r'no(?:further|longer)|offlimits|(?:rights?|permission|usage|use|approval).{0,80}(?:void|invalid|lapsed)|'
-    r'(?:pull|recall|retire|remove|cease|stop|discontinue|withdraw|suspend|halt|rescind|cancel|revoke)|'
+    r'no(?:further|longer|moreuse|reuse|republication)|offlimits|notcleared|barred|'
+    r'(?:grant|rights?|permission|usage|use|approval).{0,80}(?:void|invalid|lapsed|ended|terminated)|'
+    r'(?:pause|freeze|tookoffline|take.{0,60}offline)|'
+    r'(?:pull|recall|retire|remove|cease|stop(?:all|any|further|using|printing|display|posting|publication|circulating|reusing|sharing)|'
+    r'(?:must|should|shall|please|immediately)stop|discontinue|withdraw|suspend|halt|rescind|cancel|revoke)|'
     r'(?:do|must|may|can|should)not(?:use|print|publish|display|circulate|share|distribute)')
 _RIGHTS_AXES = {
     'asset': _EN_IMAGE,

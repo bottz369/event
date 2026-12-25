@@ -701,8 +701,10 @@ def _render_project_images(project_id, *, draft, retry_version=None):
         return pp.sources_current(visible, shown)
 
     def save(images):
-        if not pp.save(project_id, images, settings=settings, expected_source=version, staged=True):
+        published = pp.save(project_id, images, settings=settings, expected_source=version, staged=True)
+        if not published:
             raise pp.OutputStorageError('画像を保存できませんでした。')
+        return published
 
     prefix = 'draft_' if draft else ''
     names = {k: (prefix+k, prefix+k+'_preview') for k in originals}

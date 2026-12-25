@@ -145,6 +145,22 @@ def _gate(settings):
     return json.dumps([context, signature])
 
 
+def _bound_version(version, publication):
+    # Old project tickets without a binding cannot prove their generation.
+    return _hash(json.dumps([str(version), publication]))
+
+
+def _current_project(batch):
+    from services import project_previews as pp
+    if not batch['project_id']:
+        return True
+    try:
+        version, saved = pp.delivery_source(batch['project_id'])
+        return _bound_version(version, getattr(saved, 'publication', None)) == batch['version']
+    except pp.SourceChanged:
+        return False
+
+
 def begin(project_id, version, expected, scope, *, settings=None):
     """Use a stable project/session scope, independent of revision.
 
@@ -164,6 +180,7 @@ def begin(project_id, version, expected, scope, *, settings=None):
         latest, saved = project_previews.delivery_source(project_id)
         if latest != version:
             raise DeliveryError('Stale project')
+        version = _bound_version(version, getattr(saved, 'publication', None))
         if settings is None:
             settings = saved
     gate = _gate({} if settings is None else settings)
@@ -283,9 +300,21 @@ class Ticket:
             _check(json.loads(batch['manifest']).get(role), row['png'], row['token_hash'])
             return row['png']
 
-    def commit(self):
+    def commit(self, *, publication=None):
         with self._staging(write=True) as (db, batch):
             _contents(db, batch)
+            version = batch['version']
+            if publication is not None:
+                # The project route stages before saving. Adopt only its own
+                # committed image pair, never an arbitrary intervening save.
+                from services import project_previews as pp
+                manifest = json.loads(batch['manifest'])
+                if (not isinstance(publication, dict) or not pp._intact(publication)
+                        or publication.get('project_id') != batch['project_id']
+                        or set(manifest) != _PAIR
+                        or publication.get('png_sha256') != {k: manifest[k][1] for k in ('grid', 'tt')}):
+                    raise DeliveryError('Saved output did not match the staged image pair')
+                version = _bound_version(publication['project_source'], pp._digest(publication))
             # Only a successful newer commit supersedes older generations.
             # Include older stages so they can never win by finishing late.
             replaced = db.execute("""UPDATE batches SET state='revoked'
@@ -294,8 +323,8 @@ class Ticket:
             now = time()
             if batch['expires'] <= now:
                 raise DeliveryError('Stage expired')
-            db.execute("UPDATE batches SET state='live', expires=? WHERE generation=?",
-                       (now + URL_TTL, self.generation))
+            db.execute("UPDATE batches SET state='live', expires=?, version=? WHERE generation=?",
+                       (now + URL_TTL, version, self.generation))
         if replaced:
             collect()
 
@@ -310,7 +339,8 @@ class Ticket:
             with _db() as db:
                 batch = _batch(db, self.generation, 'live')
                 _contents(db, batch)
-                return batch['expires'] > time()
+            # Do not hold the delivery SQLite lock while reading the project.
+            return _current_project(batch) and batch['expires'] > time()
         except (OSError, sqlite3.Error, ValueError):
             return False
 
@@ -318,15 +348,14 @@ class Ticket:
 def _allowed(batch):
     from services import project_previews as pp
 
-    pid = batch['project_id']
     settings, signature = json.loads(batch['gate'])
     try:
-        if pid and pp.delivery_source(pid)[0] != batch['version']:
+        if not _current_project(batch):
             return False
         if not pp.sources_current(settings, signature):
             return False
         # No DB or delivery lock is held during potentially slow evidence checks.
-        return not pid or pp.delivery_source(pid)[0] == batch['version']
+        return _current_project(batch)
     except pp.SourceChanged:
         return False
 

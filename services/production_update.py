@@ -46,8 +46,11 @@ def load_target(project_id):
         db.close()
 
 
-def ensure_current(project_id, expected_revision):
-    if load_target(project_id)['revision'] != expected_revision:
+def ensure_current(project_id, expected_revision, *, saved_preview=None):
+    from services.project_previews import KEY
+    current = load_target(project_id)
+    if (current['revision'] != expected_revision
+            or saved_preview is not None and current['draft'].flyer_settings.get(KEY) != saved_preview):
         raise ProjectChanged('更新先がアプリなどで変更されています。上書きせず停止しました。「中止」して、プロジェクト更新から選び直してください。')
 
 
